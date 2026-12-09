@@ -26,6 +26,10 @@ jobs:
       - name: 🚀 运行续期脚本
         env:
           MWS_TOKEN: ${{ secrets.MWS_TOKEN }}
+          # 打码平台（平台已强制 Turnstile，必填其一）
+          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
+          # 可选：2captcha | capmonster | capsolver，默认 2captcha
+          CAPTCHA_PROVIDER: ${{ secrets.CAPTCHA_PROVIDER }}
           # 通知走 notify-gateway，统一发邮件 + Telegram（仓库不内置 SMTP/TG）
           NOTIFY_URL: ${{ secrets.NOTIFY_URL }}
           NOTIFY_TOKEN: ${{ secrets.NOTIFY_TOKEN }}
