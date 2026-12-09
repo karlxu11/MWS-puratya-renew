@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MWS 自动续期脚本 (API + Cookie 自动刷新版)
-- 优先使用 Cookie 调用 API 进行续期，失败时自动通过 Discord 刷新 Cookie
-- 使用 frame_locator 可靠地处理 Turnstile
+MWS 自动续期与唤醒脚本 (Turnstile 外部解算版)
 """
 
-import os, sys, re, json, time, random, subprocess
+import os
+import sys
+import re
+import json
+import time
+import random
+import subprocess
 from datetime import datetime
 import requests
 
 try:
     from patchright.sync_api import sync_playwright
-    DRIVER_NAME = "Patchright"
+    from patchright_turnstile import solve_turnstile_sync
+    DRIVER_NAME = "Patchright + External Turnstile Solver"
 except ImportError:
     from playwright.sync_api import sync_playwright
-    DRIVER_NAME = "Playwright"
+    DRIVER_NAME = "Playwright (Turnstile 解算器未安装)"
 
 BASE_URL = "https://cloud.m-ws.cc"
 DASH_URL = f"{BASE_URL}/dash"
@@ -23,106 +28,121 @@ API = f"{BASE_URL}/api"
 COOKIE_NAME = "__Host-mrtcloud_token"
 SCREENSHOT_DIR = "./screenshots"
 
-# ==================== 核心配置：请根据你的 Secrets 选择方案 ====================
-# 方案一：使用 Cookie（配合 Discord 自动刷新）
-USE_COOKIE_AUTH = True
-COOKIE_VALUE = os.environ.get("MWS_TOKEN", "").strip()  # 你的 __Host-mrtcloud_token
 
-# 方案二：使用 Bearer Token（如果你有可用的 Bearer Token）
-USE_BEARER_AUTH = False
-BEARER_TOKEN = os.environ.get("MWS_BEARER_TOKEN", "").strip()
-# =============================================================================
+def now_str():
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-def now_str(): return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 def clean_and_ensure_dir(path):
     if os.path.exists(path):
         for f in os.listdir(path):
             fp = os.path.join(path, f)
             if os.path.isfile(fp):
-                try: os.unlink(fp)
-                except: pass
-    else: os.makedirs(path)
+                try:
+                    os.unlink(fp)
+                except Exception:
+                    pass
+    else:
+        os.makedirs(path)
+
 
 def send_tg_message(text):
     token, chat = os.environ.get("TG_BOT_TOKEN", "").strip(), os.environ.get("TG_CHAT_ID", "").strip()
-    if not token or not chat: return False
+    if not token or not chat:
+        return False
     try:
         r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
                           json={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=30)
-        if r.status_code == 200: print("[✓] TG 文本推送成功"); return True
-        print(f"[!] TG 文本失败: {r.status_code}")
-    except Exception as e: print(f"[!] TG 文本异常: {e}")
+        if r.status_code == 200:
+            print("[✓] TG 文本推送成功")
+            return True
+    except Exception as e:
+        print(f"[!] TG 文本异常: {e}")
     return False
+
 
 def send_tg_photo(path, caption=""):
     token, chat = os.environ.get("TG_BOT_TOKEN", "").strip(), os.environ.get("TG_CHAT_ID", "").strip()
-    if not token or not chat: return False
-    if not os.path.exists(path): return send_tg_message(caption)
+    if not token or not chat:
+        return False
+    if not os.path.exists(path):
+        return send_tg_message(caption)
     try:
         with open(path, "rb") as f:
             r = requests.post(f"https://api.telegram.org/bot{token}/sendPhoto",
                               data={"chat_id": chat, "caption": caption[:1024], "parse_mode": "HTML"},
                               files={"photo": f}, timeout=30)
-        if r.status_code == 200: print(f"[✓] TG 截图成功: {os.path.basename(path)}"); return True
-        print(f"[!] TG 截图失败: {r.status_code}")
+        if r.status_code == 200:
+            print(f"[✓] TG 截图成功: {os.path.basename(path)}")
+            return True
         return send_tg_message(caption)
-    except Exception as e: print(f"[!] TG 截图异常: {e}"); return send_tg_message(caption)
+    except Exception as e:
+        print(f"[!] TG 截图异常: {e}")
+        return send_tg_message(caption)
+
 
 def extract_token(context):
     for c in context.cookies():
-        if c.get("name") == COOKIE_NAME and c.get("value"): return c["value"]
+        if c.get("name") == COOKIE_NAME and c.get("value"):
+            return c["value"]
     return None
+
 
 def update_github_secret(new_token):
     pat = (os.environ.get("GH_PAT") or "").strip()
-    if not pat: return False, "未配置 GH_PAT"
-    env = os.environ.copy(); env["GH_TOKEN"] = pat
+    if not pat:
+        return False, "未配置 GH_PAT"
+    env = os.environ.copy()
+    env["GH_TOKEN"] = pat
     try:
         r = subprocess.run(["gh", "secret", "set", "MWS_TOKEN", "--body", new_token],
                            env=env, capture_output=True, text=True, timeout=30)
-        if r.returncode == 0: return True, "Secret 已更新"
+        if r.returncode == 0:
+            return True, "Secret 已更新"
         return False, f"gh 失败: {(r.stderr or r.stdout).strip()}"
-    except Exception as e: return False, f"更新异常: {e}"
+    except Exception as e:
+        return False, f"更新异常: {e}"
 
-def human_move(page, x, y, steps=None):
-    steps = steps or random.randint(10, 18)
-    page.mouse.move(x + random.uniform(-50, 50), y + random.uniform(-30, 30), steps=steps)
-    page.wait_for_timeout(random.randint(100, 200))
-    page.mouse.move(x, y, steps=random.randint(4, 8))
-    page.wait_for_timeout(random.randint(80, 180))
-    page.mouse.click(x, y)
 
-def click_turnstile_iframe(page, timeout_sec=12):
-    """使用 frame_locator 链式定位并点击 Turnstile checkbox"""
-    for attempt in range(3):
-        # 检查 iframe 是否存在
-        iframe_loc = page.locator("iframe[src*='challenges.cloudflare.com']")
-        if iframe_loc.count() == 0:
-            print(f"[✓] Turnstile iframe 未出现 (尝试 {attempt+1}/3)"); return True
-        try:
-            print(f"[*] 使用 frame_locator 点击 Turnstile checkbox (第 {attempt+1} 次)")
-            page.frame_locator("iframe[src*='challenges.cloudflare.com']") \
-                .frame_locator("iframe") \
-                .locator("input[type='checkbox']") \
-                .click(timeout=5000)
-            page.wait_for_timeout(5000)
-        except Exception as e:
-            print(f"[!] Turnstile 点击异常: {e}")
-            page.wait_for_timeout(1500)
-    
-    # 最后检查 iframe 是否消失
-    iframe_loc = page.locator("iframe[src*='challenges.cloudflare.com']")
-    if iframe_loc.count() == 0:
-        print("[✓] Turnstile 已消失"); return True
-    print("[!] Turnstile 多次尝试后仍存在"); return False
+def handle_turnstile_by_solver(page):
+    """使用 patchright-turnstile 调用外部解算服务获取并注入 Token"""
+    peak_api_key = (os.environ.get("PEAK_API_KEY") or "").strip()
+    if not peak_api_key:
+        print("[!] 未配置 PEAK_API_KEY 环境变量，跳过外部代理解算。")
+        return False
+
+    # 检测页面是否存在 Turnstile 控件
+    has_turnstile = any("challenges.cloudflare.com" in f.url for f in page.frames)
+    if not has_turnstile:
+        print("[✓] 未检测到 Turnstile，无需解算。")
+        return True
+
+    proxy = os.environ.get("NODE_LINK") or os.environ.get("PROXY_URL")
+    try:
+        print("[*] 正在调用外部服务解算 Turnstile...")
+        token = solve_turnstile_sync(
+            page,
+            api_key=peak_api_key,
+            proxy=proxy,
+            timeout=120.0
+        )
+        if token:
+            print("[✓] Turnstile Token 获取并注入成功。")
+            page.wait_for_timeout(3000)
+            return True
+    except Exception as e:
+        print(f"[!] Turnstile 外部解算异常: {e}")
+    return False
+
 
 def collect_via_context(api_context):
     items = []
     for kind, path, key in [("Bot", "/bots", "bots"), ("Site", "/sites", "sites")]:
         try:
             r = api_context.get(API + path, timeout=30000)
-            if not r.ok: items.append((kind, None, f"<HTTP {r.status}>", None, "unknown")); continue
+            if not r.ok:
+                items.append((kind, None, f"<HTTP {r.status}>", None, "unknown"))
+                continue
             data = r.json()
             lst = data if isinstance(data, list) else data.get(key, [])
             for obj in (lst or []):
@@ -136,24 +156,31 @@ def collect_via_context(api_context):
             items.append((kind, None, f"<异常 {e}>", None, "unknown"))
     return items
 
-def is_offline(st): return st in ["offline", "stopped", "0", "false", "suspended", "exited"]
 
-def try_api_renew(api_context, items_before, headers):
-    """尝试通过 API 直接续期"""
+def is_offline(st):
+    return st in ["offline", "stopped", "0", "false", "suspended", "exited"]
+
+
+def try_api_renew(api_context, items_before):
+    headers = {"X-Requested-With": "XMLHttpRequest", "Referer": DASH_URL}
     renewed = set()
     for kind, oid, name, _, _ in items_before:
-        if oid is None: continue
+        if oid is None:
+            continue
         ep = f"{API}/bots/{oid}/renew" if kind == "Bot" else f"{API}/sites/{oid}/renew"
         try:
             r = api_context.post(ep, headers=headers, timeout=30000)
-            if r.ok: print(f"[✓] API 续期成功: {kind} [{name}]"); renewed.add((kind, oid))
-            elif r.status == 403: print(f"[i] API 需验证 (403): {kind} [{name}]")
-            else: print(f"[!] API HTTP {r.status}: {kind} [{name}]")
-        except Exception as e: print(f"[!] API 异常: {kind} [{name}] - {e}")
+            if r.ok:
+                print(f"[✓] API 直接续期成功: {kind} [{name}]")
+                renewed.add((kind, oid))
+            elif r.status == 403:
+                print(f"[i] API 需验证 (403): {kind} [{name}]")
+        except Exception as e:
+            print(f"[!] API 异常: {kind} [{name}] - {e}")
     return renewed
 
+
 def find_renew_elements(page):
-    """正则匹配所有可交互元素，兼容自定义组件"""
     pat = re.compile(r"renew|延長|续期|更新|extend", re.I)
     exclude = re.compile(r"restart|再起動|重启|start|起動|启动", re.I)
     candidates = page.locator("button, a, [role='button'], div[onclick], span[onclick]")
@@ -161,153 +188,149 @@ def find_renew_elements(page):
     for i in range(candidates.count()):
         el = candidates.nth(i)
         try:
-            if not el.is_visible(): continue
+            if not el.is_visible():
+                continue
             txt = (el.inner_text() or "").strip()
             if pat.search(txt) and not exclude.search(txt):
                 found.append((el, txt))
-        except: continue
+        except Exception:
+            continue
     return found
 
+
 def main():
-    # 1. 根据配置选择认证方式
-    if USE_COOKIE_AUTH:
-        if not COOKIE_VALUE: print("[✗] 未设置 MWS_TOKEN (Cookie)"); sys.exit(1)
-        print("[*] 认证方式: Cookie")
-    elif USE_BEARER_AUTH:
-        if not BEARER_TOKEN: print("[✗] 未设置 MWS_BEARER_TOKEN"); sys.exit(1)
-        print("[*] 认证方式: Bearer Token")
-    else:
-        print("[✗] 请在代码中启用一种认证方式"); sys.exit(1)
+    mws_token = os.environ.get("MWS_TOKEN", "").strip()
+    if not mws_token:
+        print("[✗] MWS_TOKEN 未设置")
+        sys.exit(1)
 
     clean_and_ensure_dir(SCREENSHOT_DIR)
-    current_token = COOKIE_VALUE if USE_COOKIE_AUTH else BEARER_TOKEN
     print(f"[*] 引擎: {DRIVER_NAME}")
 
     with sync_playwright() as p:
         browser = None
         try:
             use_headless = False if os.environ.get("DISPLAY") else True
-            browser = p.chromium.launch(headless=use_headless,
-                                        args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1366,900"])
+            browser = p.chromium.launch(
+                headless=use_headless,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1366,900"]
+            )
             ctx = browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP")
-            
-            # 根据认证方式设置 Cookie 或 Header
-            if USE_COOKIE_AUTH:
-                ctx.add_cookies([{"name": COOKIE_NAME, "value": current_token, "domain": "cloud.m-ws.cc",
-                                  "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"}])
-                auth_headers = {}
-            else:
-                auth_headers = {"Authorization": f"Bearer {current_token}"}
-
+            ctx.add_cookies([{
+                "name": COOKIE_NAME, "value": mws_token, "domain": "cloud.m-ws.cc",
+                "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"
+            }])
             page = ctx.new_page()
 
-            # 0) Token 验证 (对 Bearer 和 Cookie 都适用)
-            verify_headers = auth_headers if USE_BEARER_AUTH else {}
-            r = ctx.request.get(f"{API}/auth/me", headers=verify_headers, timeout=30000)
+            # 验证登录有效性
+            r = ctx.request.get(f"{API}/auth/me", timeout=30000)
             if r.status == 401:
-                msg = f"⚠️ <b>Token 失效</b> ({now_str()})\n请更新 Secret"
-                send_tg_message(msg); print(msg); sys.exit(1)
-            if not r.ok: print(f"[✗] 验证异常: HTTP {r.status}"); sys.exit(1)
+                msg = f"⚠️ <b>Token 失效</b> ({now_str()})\n请更新 Secret MWS_TOKEN"
+                send_tg_message(msg)
+                print(msg)
+                sys.exit(1)
             print(f"[✓] 登录有效: {r.json().get('username', '?')}")
 
-            # 1) 维护前状态
             items_before = collect_via_context(ctx.request)
             if not items_before:
-                send_tg_message(f"<b>MWS 报告</b> ({now_str()})\n无实例，跳过。"); return
+                send_tg_message(f"<b>MWS 报告</b> ({now_str()})\n无实例。")
+                return
 
-            # 2) 尝试 API 直接续期 (带认证头)
-            api_renewed = try_api_renew(ctx.request, items_before, auth_headers)
+            api_renewed = try_api_renew(ctx.request, items_before)
 
-            # 3) 如果 API 失败或需要验证，回退到 UI
-            if len(api_renewed) < len([i for i in items_before if i[1] is not None]):
-                print("[*] 部分实例 API 续期未成功，回退 UI...")
-                # 打开 Dashboard
-                try: page.goto(DASH_URL, wait_until="commit", timeout=45000)
-                except Exception as e: print(f"[!] 导航异常: {e}")
-                page.wait_for_timeout(8000)
-                
-                # 可靠的 Turnstile 处理
-                click_turnstile_iframe(page, timeout_sec=10)
-                page.wait_for_timeout(2000)
-                page.screenshot(path=f"{SCREENSHOT_DIR}/dash_before.png", full_page=True)
+            # 打开控制面板
+            print(f"[*] 打开 Dashboard: {DASH_URL}")
+            try:
+                page.goto(DASH_URL, wait_until="commit", timeout=45000)
+            except Exception as e:
+                print(f"[!] 导航异常: {e}")
 
-                # 离线唤醒
-                for kind, oid, name, _, st in items_before:
-                    if oid is not None and is_offline(st):
-                        ep = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
-                        try:
-                            s = ctx.request.post(API + ep, headers=auth_headers)
-                            if s.ok: print(f"  -> [API] 已启动 {kind} [{name}]")
-                        except: pass
+            page.wait_for_timeout(5000)
 
-                # UI 续期
-                renew_els = find_renew_elements(page)
-                print(f"[*] UI 检测到 {len(renew_els)} 个续期元素")
-                for idx, (el, label) in enumerate(renew_els):
-                    print(f"  👆 [{idx+1}/{len(renew_els)}] {label[:30]}")
-                    page.screenshot(path=f"{SCREENSHOT_DIR}/before_{idx}.png")
+            # 优先处理可能出现的 Turnstile 验证
+            handle_turnstile_by_solver(page)
+
+            # 离线唤醒
+            for kind, oid, name, _, st in items_before:
+                if oid is not None and is_offline(st):
+                    ep = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
                     try:
-                        box = el.bounding_box()
-                        if box:
-                            human_move(page, box["x"] + box["width"]/2, box["y"] + box["height"]/2)
-                        else:
-                            el.click()
-                        page.wait_for_timeout(3000)
-                        click_turnstile_iframe(page, timeout_sec=8)
-                        page.screenshot(path=f"{SCREENSHOT_DIR}/after_{idx}.png")
-                    except Exception as e:
-                        print(f"  [!] 元素 {idx} 处理异常: {e}")
+                        s = ctx.request.post(API + ep)
+                        if s.ok:
+                            print(f"  -> [API] 已启动 {kind} [{name}]")
+                    except Exception:
+                        pass
 
-            # 4) 刷新并截图
+            # UI 交互兜底续期
+            renew_els = find_renew_elements(page)
+            print(f"[*] UI 找到 {len(renew_els)} 个续期元素")
+            for idx, (el, label) in enumerate(renew_els):
+                print(f"  👆 [{idx+1}/{len(renew_els)}] {label[:30]}")
+                page.screenshot(path=f"{SCREENSHOT_DIR}/before_{idx}.png")
+                try:
+                    el.click(force=True)
+                    page.wait_for_timeout(3000)
+                    handle_turnstile_by_solver(page)
+                    page.screenshot(path=f"{SCREENSHOT_DIR}/after_{idx}.png")
+                except Exception as e:
+                    print(f"  [!] 元素处理异常: {e}")
+
+            # 刷新复核
             page.wait_for_timeout(3000)
-            try: page.reload(wait_until="commit", timeout=45000)
-            except Exception as e: print(f"[!] 刷新异常: {e}")
-            page.wait_for_timeout(6000)
+            try:
+                page.reload(wait_until="commit", timeout=45000)
+            except Exception:
+                pass
+            page.wait_for_timeout(5000)
             after_pic = f"{SCREENSHOT_DIR}/dash_after.png"
             page.screenshot(path=after_pic, full_page=True)
-            print(f"[📸] 最终截图: {after_pic}")
 
-            # 5) Token 刷新检查
-            latest = extract_token(ctx)
-            if latest and latest != current_token:
-                current_token = latest
+            latest_token = extract_token(ctx)
+            if latest_token and latest_token != mws_token:
+                mws_token = latest_token
                 print("[i] 捕获新 Token")
 
-            # 6) 二次核验
             items_after = collect_via_context(ctx.request)
             after_map = {(k, oid): (rem, st) for k, oid, _, rem, st in items_after if oid is not None}
             lines, failed = [], 0
+
             for kind, oid, name, rem_b, st_b in items_before:
                 if oid is None:
-                    lines.append(f"  · ❌ {kind} {name}：列表失败"); failed += 1; continue
+                    lines.append(f"  · ❌ {kind} {name}：列表失败")
+                    failed += 1
+                    continue
                 rem_a, st_a = after_map.get((kind, oid), (None, "unknown"))
                 b = int(rem_b) if rem_b is not None else 0
                 a = int(rem_a) if rem_a is not None else 0
                 ok = (rem_a is not None) and (a >= 167 or a > b)
                 icon = "🔴 离线" if is_offline(st_a) else "🟢 在线"
-                if is_offline(st_b) and not is_offline(st_a): icon = "🚀 已唤醒"
+                if is_offline(st_b) and not is_offline(st_a):
+                    icon = "🚀 已唤醒"
+
                 if ok:
                     lines.append(f"  · ✅ <b>{kind} {name}</b>：{b}h → <b>{a}h</b> | {icon}")
                 else:
-                    lines.append(f"  · ❌ <b>{kind} {name}</b>：未生效（{b}h → {a}h）| {icon}"); failed += 1
+                    lines.append(f"  · ❌ <b>{kind} {name}</b>：未生效（{b}h → {a}h）| {icon}")
+                    failed += 1
 
             status = "全部完成" if failed == 0 else "部分失败"
             title = f"MWS 报告 ({now_str()}) · {status}"
             content = "\n".join(lines)
 
-            # 7) Token 回写
-            if current_token != (COOKIE_VALUE if USE_COOKIE_AUTH else BEARER_TOKEN):
-                ok, msg = update_github_secret(current_token)
+            if mws_token != os.environ.get("MWS_TOKEN"):
+                ok, msg = update_github_secret(mws_token)
                 print(f"[i] {msg}")
-                if ok: content += "\n\n🔄 Secret 已自动更新"
 
             caption = f"<b>{title}</b>\n\n{content}"
             print("\n" + title + "\n" + content.replace("<b>", "").replace("</b>", ""))
             send_tg_photo(after_pic, caption)
-            if failed > 0: sys.exit(1)
+            if failed > 0:
+                sys.exit(1)
 
         finally:
-            if browser: browser.close(); print("[*] 浏览器已关闭")
+            if browser:
+                browser.close()
+
 
 if __name__ == "__main__":
     main()
