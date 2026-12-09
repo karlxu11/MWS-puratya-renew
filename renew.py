@@ -241,8 +241,8 @@ async def main_async():
 
             print("[*] 注入 Cookie 并验证...")
             await ctx.add_cookies([{
-                "name": COOKIE_NAME, "value": mws_token, "url": "https://cloud.m-ws.cc/",
-                "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"
+                "name": COOKIE_NAME, "value": mws_token, "url": "https://cloud.m-ws.cc",
+                "secure": True, "httpOnly": True, "sameSite": "Lax"
             }])
 
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
