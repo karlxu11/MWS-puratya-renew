@@ -2,7 +2,6 @@ name: 🚀 MWS 自动续期与离线唤醒
 
 on:
   schedule:
-    # UTC 01:00 = 北京时间 09:00，每周一、三、五运行
     - cron: '0 1 * * 1,3,5'
   workflow_dispatch: {}
 
@@ -26,9 +25,11 @@ jobs:
 
       - name: 🛠️ 安装依赖
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
+          set -ex
+          sudo apt-get update
+          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
           pip install requests patchright patchright-turnstile deflare
-          patchright install chromium --with-deps
+          patchright install chromium
 
       - name: 🚀 运行续期 (Xvfb 有头模式)
         env:
@@ -40,16 +41,17 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           TZ: Asia/Shanghai
         run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" \
-            python3 renew.py
+          set -ex
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 -u renew.py
 
       - name: 📸 归档截图
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dash-screenshots
-          path: ./screenshots/*.png
+          path: ./screenshots/
           retention-days: 3
+          if-no-files-found: warn
 
       - name: 🗑️ 清理旧的工作流运行记录
         if: always()
