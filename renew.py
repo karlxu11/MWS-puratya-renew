@@ -241,7 +241,7 @@ async def main_async():
 
             print("[*] 注入 Cookie 并验证...")
             await ctx.add_cookies([{
-                "name": COOKIE_NAME, "value": mws_token, "domain": "cloud.m-ws.cc",
+                "name": COOKIE_NAME, "value": mws_token, "url": "https://cloud.m-ws.cc/",
                 "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"
             }])
 
