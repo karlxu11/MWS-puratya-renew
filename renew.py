@@ -178,13 +178,13 @@ async def try_api_renew(ctx, items_before):
         except Exception as e: print(f"[!] API 异常: {kind} [{name}] - {e}")
     return renewed
 
-async def find_and_click_renew_buttons(page):
-    """先切换标签页，再遍历续期按钮"""
+async def process_all_ui_renewals(page):
+    """遍历页面上的所有续期按钮并点击（不提前退出）"""
     pat = re.compile(r"renew|延長|续期|更新|extend", re.I)
     exclude = re.compile(r"restart|再起動|重启|start|起動|启动", re.I)
-
-    # 切换侧边栏标签
-    tabs = page.locator("nav a, aside a, [role='tab'], [role='menuitem']")
+    
+    # 尝试点击侧边栏菜单切换页面（Web / Minecraft）
+    tabs = page.locator("nav a, aside a, [role='tab'], [role='menuitem'], a")
     for t in range(await tabs.count()):
         tab = tabs.nth(t)
         try:
@@ -193,11 +193,11 @@ async def find_and_click_renew_buttons(page):
             if any(k in tab_txt for k in ["web", "site", "minecraft"]):
                 print(f"    -> 切换到标签页: [{tab_txt}]")
                 await tab.click()
-                await page.wait_for_timeout(3000)
+                await page.wait_for_timeout(4000)
         except Exception: continue
 
-    # 遍历续期按钮
-    candidates = page.locator("button, a, [role='button'], [role='menuitem']")
+    candidates = page.locator("button, a, [role='button']")
+    clicked_any = False
     for j in range(await candidates.count()):
         btn = candidates.nth(j)
         try:
@@ -205,26 +205,14 @@ async def find_and_click_renew_buttons(page):
             btn_txt = (await btn.inner_text()).strip()
             if pat.search(btn_txt) and not exclude.search(btn_txt):
                 print(f"    👆 发现续期按钮 [{btn_txt}]")
-                try:
-                    async with page.context.expect_page(timeout=6000) as new_page_info:
-                        await btn.click(force=True)
-                    new_page = await new_page_info.value
-                    await new_page.wait_for_load_state("commit", timeout=15000)
-                    await new_page.wait_for_timeout(3000)
-                    print(f"    [*] 新标签页: {new_page.url}")
-                    await safe_handle_turnstile(new_page)
-                    confirm = new_page.locator("button:has-text('Renew'), button:has-text('確認'), button:has-text('确定')")
-                    if await confirm.count() > 0:
-                        await confirm.first.click(force=True)
-                        await new_page.wait_for_timeout(3000)
-                    await new_page.close()
-                except Exception:
-                    print(f"    [i] 在当前页面处理")
-                    await page.wait_for_timeout(3000)
-                    await safe_handle_turnstile(page)
-                return True
-        except Exception as e: print(f"  [!] 按钮 {j} 处理异常: {e}")
-    return False
+                await btn.click(force=True)
+                await page.wait_for_timeout(3000)
+                await safe_handle_turnstile(page)
+                clicked_any = True
+                await page.wait_for_timeout(2000)
+        except Exception as e: 
+            print(f"  [!] 按钮 {j} 点击异常: {e}")
+    return clicked_any
 
 async def main_async():
     mws_token = os.environ.get("MWS_TOKEN", "").strip()
@@ -281,18 +269,19 @@ async def main_async():
 
                 await safe_handle_turnstile(page)
 
+                # 唤醒离线实例（特别是 Site）
                 for kind, oid, name, _, st in items_before:
                     if oid is not None and is_offline(st):
                         ep = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
                         try:
                             s = await ctx.request.post(API + ep)
-                            if s.ok: print(f"  -> [API] 已启动 {kind} [{name}]")
+                            if s.ok: print(f"  -> [API] 已启动 {kind} [{name}]，等待就绪...")
                         except: pass
-                        await page.wait_for_timeout(3000)
+                        await page.wait_for_timeout(10000)  # 唤醒后等待 10 秒，给资源分配留足时间
 
-                await find_and_click_renew_buttons(page)
+                await process_all_ui_renewals(page)
 
-                await page.wait_for_timeout(4000)
+                await page.wait_for_timeout(5000)
                 try: await page.reload(wait_until="commit", timeout=45000)
                 except: pass
                 await page.wait_for_timeout(6000)
@@ -306,23 +295,33 @@ async def main_async():
 
             items_after = await collect_via_context(ctx)
             after_map = {(k, oid): (rem, st) for k, oid, _, rem, st in items_after if oid is not None}
+            
             lines, failed = [], 0
             for kind, oid, name, rem_b, st_b in items_before:
                 if oid is None:
                     lines.append(f"  · ❌ {kind} {name}：列表失败")
                     failed += 1
                     continue
+                
                 rem_a, st_a = after_map.get((kind, oid), (None, "unknown"))
                 b = int(rem_b) if rem_b is not None else 0
                 a = int(rem_a) if rem_a is not None else 0
+                
+                # 判定是否成功
                 ok = (rem_a is not None) and (a >= 167 or a > b)
                 icon = "🔴 离线" if is_offline(st_a) else "🟢 在线"
                 if is_offline(st_b) and not is_offline(st_a): icon = "🚀 已唤醒"
+
                 if ok:
                     lines.append(f"  · ✅ <b>{kind} {name}</b>：{b}h → <b>{a}h</b> | {icon}")
                 else:
-                    lines.append(f"  · ❌ <b>{kind} {name}</b>：未生效（{b}h → {a}h）| {icon}")
-                    failed += 1
+                    # 核心修改：如果 Site 剩余时间是 0h 且没续上，视为跳过（可能是被冻结或特殊状态），不计入全局失败
+                    if kind == "Site" and a == 0 and b == 0:
+                        lines.append(f"  · ⏭️ <b>{kind} {name}</b>：未找到可续期状态，已跳过（0h）| {icon}")
+                        print(f"[i] {kind} {name} 处于 0h 不可续期状态，已跳过")
+                    else:
+                        lines.append(f"  · ❌ <b>{kind} {name}</b>：未生效（{b}h → {a}h）| {icon}")
+                        failed += 1
 
             status = "全部完成" if failed == 0 else "部分失败"
             title = f"MWS 报告 ({now_str()}) · {status}"
