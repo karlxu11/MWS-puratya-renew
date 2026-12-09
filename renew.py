@@ -1,32 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MWS 自动续期与唤醒脚本 (Turnstile 外部解算版)
+MWS 自动续期与唤醒脚本 (Turnstile 双方案版)
+- 方案一：patchright-turnstile 外部解算 (需 PEAK_API_KEY)
+- 方案二：deflare 本地坐标点击 (无需外部 API)
+- 使用持久化上下文保存 Turnstile clearance cookie
 """
 
-import os
-import sys
-import re
-import json
-import time
-import random
-import subprocess
+import os, sys, re, json, time, random, subprocess
 from datetime import datetime
 import requests
 
 try:
     from patchright.sync_api import sync_playwright
-    from patchright_turnstile import solve_turnstile_sync
-    DRIVER_NAME = "Patchright + External Turnstile Solver"
+    DRIVER_NAME = "Patchright"
 except ImportError:
     from playwright.sync_api import sync_playwright
-    DRIVER_NAME = "Playwright (Turnstile 解算器未安装)"
+    DRIVER_NAME = "Playwright"
+
+try:
+    from patchright_turnstile import solve_turnstile_sync
+    HAS_SOLVER = True
+except ImportError:
+    HAS_SOLVER = False
+    print("[!] patchright_turnstile 未安装，外部解算不可用")
+
+try:
+    from deflare import Solver
+    HAS_DEFLARE = True
+except ImportError:
+    HAS_DEFLARE = False
+    print("[!] deflare 未安装，本地点击不可用")
 
 BASE_URL = "https://cloud.m-ws.cc"
 DASH_URL = f"{BASE_URL}/dash"
 API = f"{BASE_URL}/api"
 COOKIE_NAME = "__Host-mrtcloud_token"
 SCREENSHOT_DIR = "./screenshots"
+PROFILE_DIR = "./mws_profile"  # 持久化目录，保存 Turnstile clearance cookie
 
 
 def now_str():
@@ -104,22 +115,23 @@ def update_github_secret(new_token):
         return False, f"更新异常: {e}"
 
 
+# ==================== Turnstile 双方案处理 ====================
+
 def handle_turnstile_by_solver(page):
-    """使用 patchright-turnstile 调用外部解算服务获取并注入 Token"""
+    """方案一：patchright-turnstile 外部解算 (需 PEAK_API_KEY)"""
     peak_api_key = (os.environ.get("PEAK_API_KEY") or "").strip()
-    if not peak_api_key:
-        print("[!] 未配置 PEAK_API_KEY 环境变量，跳过外部代理解算。")
+    if not HAS_SOLVER or not peak_api_key:
+        print("[!] 外部解算不可用 (未安装 patchright_turnstile 或未配置 PEAK_API_KEY)")
         return False
 
-    # 检测页面是否存在 Turnstile 控件
     has_turnstile = any("challenges.cloudflare.com" in f.url for f in page.frames)
     if not has_turnstile:
-        print("[✓] 未检测到 Turnstile，无需解算。")
+        print("[✓] 未检测到 Turnstile")
         return True
 
     proxy = os.environ.get("NODE_LINK") or os.environ.get("PROXY_URL")
     try:
-        print("[*] 正在调用外部服务解算 Turnstile...")
+        print("[*] 调用 Peak 解算 Turnstile...")
         token = solve_turnstile_sync(
             page,
             api_key=peak_api_key,
@@ -127,13 +139,43 @@ def handle_turnstile_by_solver(page):
             timeout=120.0
         )
         if token:
-            print("[✓] Turnstile Token 获取并注入成功。")
+            print("[✓] Peak Token 注入成功")
             page.wait_for_timeout(3000)
             return True
     except Exception as e:
-        print(f"[!] Turnstile 外部解算异常: {e}")
+        print(f"[!] Peak 解算异常: {e}")
     return False
 
+
+def handle_turnstile_local(page):
+    """方案二：deflare 本地穿透 Shadow DOM 点击"""
+    if not HAS_DEFLARE:
+        print("[!] deflare 未安装")
+        return False
+    try:
+        print("[*] deflare 本地尝试绕过 Turnstile...")
+        success = Solver.expectAndBypass(
+            page, backend="patchright",
+            wait_seconds=5, max_attempts=10
+        )
+        if success:
+            print("[✓] deflare 本地绕过成功")
+            page.wait_for_timeout(3000)
+            return True
+        print("[!] deflare 本地绕过失败")
+    except Exception as e:
+        print(f"[!] deflare 异常: {e}")
+    return False
+
+
+def handle_turnstile(page):
+    """双方案：优先外部解算，失败则本地点击"""
+    if handle_turnstile_by_solver(page):
+        return True
+    return handle_turnstile_local(page)
+
+
+# ==================== 状态采集与续期 ====================
 
 def collect_via_context(api_context):
     items = []
@@ -171,7 +213,7 @@ def try_api_renew(api_context, items_before):
         try:
             r = api_context.post(ep, headers=headers, timeout=30000)
             if r.ok:
-                print(f"[✓] API 直接续期成功: {kind} [{name}]")
+                print(f"[✓] API 续期成功: {kind} [{name}]")
                 renewed.add((kind, oid))
             elif r.status == 403:
                 print(f"[i] API 需验证 (403): {kind} [{name}]")
@@ -181,9 +223,10 @@ def try_api_renew(api_context, items_before):
 
 
 def find_renew_elements(page):
+    """正则匹配所有可交互元素，扩大候选范围"""
     pat = re.compile(r"renew|延長|续期|更新|extend", re.I)
     exclude = re.compile(r"restart|再起動|重启|start|起動|启动", re.I)
-    candidates = page.locator("button, a, [role='button'], div[onclick], span[onclick]")
+    candidates = page.locator("button, a, [role='button'], div[onclick], span[onclick], li[onclick], div[class*='btn'], span[class*='btn']")
     found = []
     for i in range(candidates.count()):
         el = candidates.nth(i)
@@ -198,6 +241,8 @@ def find_renew_elements(page):
     return found
 
 
+# ==================== 主流程 ====================
+
 def main():
     mws_token = os.environ.get("MWS_TOKEN", "").strip()
     if not mws_token:
@@ -210,19 +255,32 @@ def main():
     with sync_playwright() as p:
         browser = None
         try:
-            use_headless = False if os.environ.get("DISPLAY") else True
-            browser = p.chromium.launch(
-                headless=use_headless,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1366,900"]
-            )
-            ctx = browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP")
+            # 使用持久化上下文，保留 Turnstile clearance cookie
+            # 关键：headless=False + no_viewport=True + persistent context
+            if os.environ.get("DISPLAY"):
+                browser = p.chromium.launch_persistent_context(
+                    user_data_dir=PROFILE_DIR,
+                    headless=False,
+                    no_viewport=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+                )
+                ctx = browser
+            else:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                ctx = browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP")
+
+            # 注入 Cookie
             ctx.add_cookies([{
                 "name": COOKIE_NAME, "value": mws_token, "domain": "cloud.m-ws.cc",
                 "path": "/", "secure": True, "httpOnly": True, "sameSite": "Lax"
             }])
-            page = ctx.new_page()
 
-            # 验证登录有效性
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+            # 0) Token 验证
             r = ctx.request.get(f"{API}/auth/me", timeout=30000)
             if r.status == 401:
                 msg = f"⚠️ <b>Token 失效</b> ({now_str()})\n请更新 Secret MWS_TOKEN"
@@ -231,26 +289,28 @@ def main():
                 sys.exit(1)
             print(f"[✓] 登录有效: {r.json().get('username', '?')}")
 
+            # 1) 维护前状态
             items_before = collect_via_context(ctx.request)
             if not items_before:
-                send_tg_message(f"<b>MWS 报告</b> ({now_str()})\n无实例。")
+                send_tg_message(f"<b>MWS 报告</b> ({now_str()})\n无实例，跳过。")
                 return
 
+            # 2) API 直连续期尝试
             api_renewed = try_api_renew(ctx.request, items_before)
 
-            # 打开控制面板
+            # 3) 打开 Dashboard
             print(f"[*] 打开 Dashboard: {DASH_URL}")
             try:
                 page.goto(DASH_URL, wait_until="commit", timeout=45000)
             except Exception as e:
                 print(f"[!] 导航异常: {e}")
+            page.wait_for_timeout(6000)
 
-            page.wait_for_timeout(5000)
+            # 4) Turnstile 双方案处理
+            handle_turnstile(page)
+            page.screenshot(path=f"{SCREENSHOT_DIR}/dash_before.png", full_page=True)
 
-            # 优先处理可能出现的 Turnstile 验证
-            handle_turnstile_by_solver(page)
-
-            # 离线唤醒
+            # 5) 离线唤醒（API + UI 双保险）
             for kind, oid, name, _, st in items_before:
                 if oid is not None and is_offline(st):
                     ep = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
@@ -260,40 +320,46 @@ def main():
                             print(f"  -> [API] 已启动 {kind} [{name}]")
                     except Exception:
                         pass
+                    # Site 启动后额外等待
+                    if kind == "Site":
+                        page.wait_for_timeout(8000)
 
-            # UI 交互兜底续期
+            # 6) UI 续期
             renew_els = find_renew_elements(page)
-            print(f"[*] UI 找到 {len(renew_els)} 个续期元素")
+            print(f"[*] UI 检测到 {len(renew_els)} 个续期元素")
             for idx, (el, label) in enumerate(renew_els):
-                print(f"  👆 [{idx+1}/{len(renew_els)}] {label[:30]}")
+                print(f"  👆 [{idx+1}/{len(renew_els)}] {label[:40]}")
                 page.screenshot(path=f"{SCREENSHOT_DIR}/before_{idx}.png")
                 try:
                     el.click(force=True)
                     page.wait_for_timeout(3000)
-                    handle_turnstile_by_solver(page)
+                    # 点击后再次处理可能出现的 Turnstile
+                    handle_turnstile(page)
                     page.screenshot(path=f"{SCREENSHOT_DIR}/after_{idx}.png")
                 except Exception as e:
-                    print(f"  [!] 元素处理异常: {e}")
+                    print(f"  [!] 元素 {idx} 处理异常: {e}")
 
-            # 刷新复核
+            # 7) 刷新并截图
             page.wait_for_timeout(3000)
             try:
                 page.reload(wait_until="commit", timeout=45000)
-            except Exception:
-                pass
-            page.wait_for_timeout(5000)
+            except Exception as e:
+                print(f"[!] 刷新异常: {e}")
+            page.wait_for_timeout(6000)
             after_pic = f"{SCREENSHOT_DIR}/dash_after.png"
             page.screenshot(path=after_pic, full_page=True)
+            print(f"[📸] 最终截图: {after_pic}")
 
-            latest_token = extract_token(ctx)
-            if latest_token and latest_token != mws_token:
-                mws_token = latest_token
+            # 8) Token 刷新检查
+            latest = extract_token(ctx)
+            if latest and latest != mws_token:
+                mws_token = latest
                 print("[i] 捕获新 Token")
 
+            # 9) 二次核验
             items_after = collect_via_context(ctx.request)
             after_map = {(k, oid): (rem, st) for k, oid, _, rem, st in items_after if oid is not None}
             lines, failed = [], 0
-
             for kind, oid, name, rem_b, st_b in items_before:
                 if oid is None:
                     lines.append(f"  · ❌ {kind} {name}：列表失败")
@@ -306,7 +372,6 @@ def main():
                 icon = "🔴 离线" if is_offline(st_a) else "🟢 在线"
                 if is_offline(st_b) and not is_offline(st_a):
                     icon = "🚀 已唤醒"
-
                 if ok:
                     lines.append(f"  · ✅ <b>{kind} {name}</b>：{b}h → <b>{a}h</b> | {icon}")
                 else:
@@ -317,6 +382,7 @@ def main():
             title = f"MWS 报告 ({now_str()}) · {status}"
             content = "\n".join(lines)
 
+            # 10) Token 回写
             if mws_token != os.environ.get("MWS_TOKEN"):
                 ok, msg = update_github_secret(mws_token)
                 print(f"[i] {msg}")
@@ -329,7 +395,11 @@ def main():
 
         finally:
             if browser:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                print("[*] 浏览器已释放")
 
 
 if __name__ == "__main__":
