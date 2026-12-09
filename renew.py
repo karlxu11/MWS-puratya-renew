@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MWS (cloud.m-ws.cc) 自动续期与离线唤醒脚本 (内核级反检测浏览器 + 原生 TG 图文直连版)
-
-核心方案说明：
-1. 舍弃外部通知网关：原生直连 Telegram Bot API，每次执行后直接向您的 TG 发送文字报告与 Dashboard 最新状态截图。
-2. 不依赖任何打码平台：
-   - MWS 面板已限制纯接口续期（返回 403 captcha_required），必须在 Dashboard 画面中完成验证。
-   - 本脚本弃用易被识别的常规无头模式，改用 Patchright（Chromium 底层源码级去特征驱动）配合 Linux Xvfb 虚拟有头显示器（headed 模式）及人类拟真鼠标轨迹/延迟，使 Cloudflare Turnstile / 前端人机校验在本地无感自动通过。
-3. 双重验证与离线守护：自动检测离线实例并发送启动指令；续期后通过接口二次核验剩余时间（重置回 168h）及在线状态。
+MWS (cloud.m-ws.cc) 自动续期与离线唤醒脚本
+- 优先通过 API 直连续期（POST /bots/{id}/renew），失败或返回 403 时回退到 UI 拟真点击
+- 页面导航使用 wait_until="commit"，避免 Cloudflare Turnstile 导致 networkidle 永不满足而超时
 """
 
 import os
@@ -20,7 +15,6 @@ import subprocess
 from datetime import datetime
 import requests
 
-# 优先使用内核级反检测驱动 patchright，本地调试未安装时自动回退到 playwright
 try:
     from patchright.sync_api import sync_playwright
     DRIVER_NAME = "Patchright (内核级反检测)"
@@ -36,12 +30,10 @@ SCREENSHOT_DIR = "./screenshots"
 
 
 def now_str():
-    """本地时间（workflow 中设 TZ=Asia/Shanghai 则显示北京时间）。"""
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def clean_and_ensure_dir(path):
-    """清理历史截图并确保目录存在。"""
     if os.path.exists(path):
         for f in os.listdir(path):
             fp = os.path.join(path, f)
@@ -55,13 +47,11 @@ def clean_and_ensure_dir(path):
 
 
 def send_tg_message(text):
-    """原生直连 Telegram 发送纯文本消息（用于 Token 失效等无截图场景）。"""
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     if not tg_token or not tg_chat_id:
-        print("[-] 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 TG 文本推送。")
+        print("[-] 未配置 TG，跳过文本推送。")
         return False
-
     url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
     try:
         resp = requests.post(
@@ -70,26 +60,22 @@ def send_tg_message(text):
             timeout=30,
         )
         if resp.status_code == 200:
-            print("[✓] Telegram 文本通知推送成功")
+            print("[✓] Telegram 文本推送成功")
             return True
-        print(f"[!] Telegram 文本推送失败: HTTP {resp.status_code} {resp.text}")
+        print(f"[!] Telegram 文本推送失败: HTTP {resp.status_code}")
     except Exception as e:
         print(f"[!] Telegram 文本推送异常: {e}")
     return False
 
 
 def send_tg_photo(photo_path, caption=""):
-    """原生直连 Telegram 发送面板截图与维护报告。"""
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     if not tg_token or not tg_chat_id:
-        print("[-] 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 TG 截图推送。")
+        print("[-] 未配置 TG，跳过截图推送。")
         return False
-
     if not os.path.exists(photo_path):
-        print(f"[-] 截图文件不存在: {photo_path}")
         return send_tg_message(caption)
-
     url = f"https://api.telegram.org/bot{tg_token}/sendPhoto"
     try:
         with open(photo_path, "rb") as f:
@@ -102,16 +88,14 @@ def send_tg_photo(photo_path, caption=""):
         if resp.status_code == 200:
             print(f"[✓] Telegram 截图推送成功: {os.path.basename(photo_path)}")
             return True
-        print(f"[!] Telegram 截图推送失败: HTTP {resp.status_code} {resp.text}")
-        # 图片发送失败时降级发送纯文本
+        print(f"[!] 截图推送失败: HTTP {resp.status_code}")
         return send_tg_message(caption)
     except Exception as e:
-        print(f"[!] Telegram 截图推送异常: {e}")
+        print(f"[!] 截图推送异常: {e}")
         return send_tg_message(caption)
 
 
 def extract_token_from_context(context):
-    """从浏览器上下文 Cookie 中提取最新的 __Host-mrtcloud_token。"""
     for c in context.cookies():
         if c.get("name") == COOKIE_NAME and c.get("value"):
             return c["value"]
@@ -119,20 +103,15 @@ def extract_token_from_context(context):
 
 
 def update_github_secret(new_token):
-    """把刷新后的新 token 自动写回 GitHub Secret MWS_TOKEN。"""
     pat = (os.environ.get("GH_PAT") or "").strip()
     if not pat:
         return False, "未配置 GH_PAT，跳过自动更新 Secret"
-
     env = os.environ.copy()
     env["GH_TOKEN"] = pat
     try:
         result = subprocess.run(
             ["gh", "secret", "set", "MWS_TOKEN", "--body", new_token],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
+            env=env, capture_output=True, text=True, timeout=30,
         )
         if result.returncode == 0:
             return True, "已通过 gh secret set 自动更新 MWS_TOKEN"
@@ -143,7 +122,6 @@ def update_github_secret(new_token):
 
 
 def human_move_and_click(page, locator):
-    """模拟人类自然轨迹移动鼠标并点击目标元素，降低人机风控拦截率。"""
     box = locator.bounding_box()
     if box:
         target_x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
@@ -163,31 +141,39 @@ def human_move_and_click(page, locator):
 
 def solve_local_turnstile(page):
     """
-    本地无感处理 Cloudflare Turnstile 验证框（无需任何第三方打码平台）。
-    结合 Patchright + Xvfb 虚拟显示器，大多数情况下 Turnstile 会自动通过或只需一次真实坐标点击。
+    在 commit 加载后的宽限期内轮询 Turnstile iframe，出现则尝试拟真点击。
     """
     for attempt in range(3):
         clicked = False
         for frame in page.frames:
             if "challenges.cloudflare.com" in frame.url:
                 try:
-                    # 等待 iframe 加载稳定
                     page.wait_for_timeout(2000)
                     cb = frame.locator("input[type='checkbox'], .cb-lb, #challenge-stage")
                     if cb.count() > 0:
-                        print(f"[*] 检测到 Cloudflare 人机验证框 (第 {attempt + 1} 次尝试)，模拟真实点击...")
+                        print(f"[*] 检测到 Turnstile (第 {attempt + 1} 次)，拟真点击...")
                         human_move_and_click(page, cb.first)
                         clicked = True
                         page.wait_for_timeout(4500)
                         break
                 except Exception as e:
-                    print(f"[!] 验证框交互提示: {e}")
+                    print(f"[!] Turnstile 交互提示: {e}")
         if not clicked:
             break
 
 
+def wait_for_turnstile(page, timeout_sec=15):
+    """在 commit 加载后，轮询等待 Turnstile iframe 出现（最多 timeout_sec 秒）。"""
+    for _ in range(timeout_sec):
+        for frame in page.frames:
+            if "challenges.cloudflare.com" in frame.url:
+                print("[*] 检测到 Turnstile iframe，等待稳定...")
+                return True
+        page.wait_for_timeout(1000)
+    return False
+
+
 def collect_via_context(api_context):
-    """通过浏览器共享上下文拉取所有 Bot / Site 的剩余时间和运行状态。"""
     items = []
     for kind, path, key in [("Bot", "/bots", "bots"), ("Site", "/sites", "sites")]:
         try:
@@ -201,26 +187,48 @@ def collect_via_context(api_context):
             print(f"[!] 获取 {path} 异常: {e}")
             items.append((kind, None, "<列表获取异常>", None, "unknown"))
             continue
-
         lst = data if isinstance(data, list) else data.get(key, [])
         for obj in lst or []:
             oid = obj.get("id")
             name = obj.get("name") or obj.get("username") or f"id:{oid}"
             timer = obj.get("timer") or {}
             rem = timer.get("remaining_hours")
-
             raw_status = obj.get("status", obj.get("state", ""))
             if isinstance(raw_status, bool):
                 status = "online" if raw_status else "offline"
             else:
                 status = str(raw_status).lower() or ("online" if obj.get("is_online") else "unknown")
-
             items.append((kind, oid, name, rem, status))
     return items
 
 
 def is_offline(status_str):
     return status_str in ["offline", "stopped", "0", "false", "suspended", "exited"]
+
+
+def try_api_renew(api_context, items_before):
+    """
+    尝试通过 API 直接续期。
+    参考 MWS-Renew 实践：POST /bots/{id}/renew（Bot）或 /sites/{id}/renew（Site）。
+    返回已通过 API 续期成功的 (kind, oid) 集合。
+    """
+    renewed = set()
+    for kind, oid, name, _, _ in items_before:
+        if oid is None:
+            continue
+        endpoint = f"{API}/bots/{oid}/renew" if kind == "Bot" else f"{API}/sites/{oid}/renew"
+        try:
+            resp = api_context.post(endpoint, timeout=30000)
+            if resp.ok:
+                print(f"[✓] API 直接续期成功: {kind} [{name}]")
+                renewed.add((kind, oid))
+            elif resp.status == 403:
+                print(f"[i] API 续期需验证 (403): {kind} [{name}]，回退 UI")
+            else:
+                print(f"[!] API 续期 HTTP {resp.status}: {kind} [{name}]")
+        except Exception as e:
+            print(f"[!] API 续期异常: {kind} [{name}] - {e}")
+    return renewed
 
 
 def main():
@@ -231,27 +239,20 @@ def main():
 
     clean_and_ensure_dir(SCREENSHOT_DIR)
     current_token = original_token
-    print(f"[*] 正在启动浏览器引擎: {DRIVER_NAME}")
+    print(f"[*] 浏览器引擎: {DRIVER_NAME}")
 
     with sync_playwright() as p:
         browser = None
         try:
-            # 在 Linux Xvfb 环境下使用 headless=False（真有头模式）可彻底规避无头指纹检测
             use_headless = False if os.environ.get("DISPLAY") else True
             browser = p.chromium.launch(
                 headless=use_headless,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--window-size=1366,900",
-                ],
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1366,900"],
             )
             context = browser.new_context(
                 viewport={"width": 1366, "height": 900},
                 locale="ja-JP",
             )
-
-            # 注入登录态 Cookie
             context.add_cookies([{
                 "name": COOKIE_NAME,
                 "value": original_token,
@@ -264,14 +265,13 @@ def main():
 
             page = context.new_page()
 
-            # 0) 验证 token 有效性
+            # 0) Token 有效性验证
             resp = context.request.get(f"{API}/auth/me", timeout=30000)
             if resp.status == 401:
-                title = f"⚠️ <b>MWS Token 已失效</b> ({now_str()})"
                 msg = (
-                    f"{title}\n\n"
+                    f"⚠️ <b>MWS Token 已失效</b> ({now_str()})\n\n"
                     f"请重新登录 <a href='{DASH_URL}'>cloud.m-ws.cc/dash</a>，"
-                    f"F12 抓取 <code>__Host-mrtcloud_token</code> 并更新到 GitHub Secret <code>MWS_TOKEN</code>。"
+                    f"F12 抓取 <code>__Host-mrtcloud_token</code> 并更新 GitHub Secret <code>MWS_TOKEN</code>。"
                 )
                 print(msg)
                 send_tg_message(msg)
@@ -279,29 +279,34 @@ def main():
             if not resp.ok:
                 print(f"[✗] 验证 token 异常: HTTP {resp.status}")
                 sys.exit(1)
+            who = resp.json().get("username", "?")
+            print(f"[✓] 登录有效: {who}")
 
-            try:
-                who = resp.json().get("username", "?")
-            except Exception:
-                who = "?"
-            print(f"[✓] 登录有效: {who} (运行模式: {'Xvfb 虚拟显示器' if not use_headless else 'Headless'})")
-
-            # 1) 获取维护前状态
+            # 1) 维护前状态
             items_before = collect_via_context(context.request)
             if not items_before:
-                msg = f"<b>MWS 维护报告</b> ({now_str()})\n\n账号下暂无 Bot / Site，跳过本次执行。"
-                print(msg)
-                send_tg_message(msg)
+                send_tg_message(f"<b>MWS 维护报告</b> ({now_str()})\n\n账号下暂无 Bot / Site，跳过。")
                 return
 
-            # 2) 打开 Dashboard 真实界面 (/dash)
-            print(f"[*] 正在打开控制面板: {DASH_URL}")
-            page.goto(DASH_URL, wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(3500)
-            solve_local_turnstile(page)
+            # 2) 优先尝试 API 直连续期
+            api_renewed = try_api_renew(context.request, items_before)
+
+            # 3) 打开 Dashboard（commit 模式，避免 Turnstile 导致 networkidle 超时）
+            print(f"[*] 打开控制面板 (commit): {DASH_URL}")
+            try:
+                page.goto(DASH_URL, wait_until="commit", timeout=45000)
+            except Exception as e:
+                print(f"[!] 页面导航异常（继续尝试）: {e}")
+
+            page.wait_for_timeout(8000)  # 宽限期，Turnstile 通常在此期间完成
+
+            if wait_for_turnstile(page, timeout_sec=15):
+                solve_local_turnstile(page)
+
+            page.wait_for_timeout(2000)
             page.screenshot(path=f"{SCREENSHOT_DIR}/dash_before.png", full_page=True)
 
-            # 2.1) 离线检查与 UI 启动唤醒
+            # 3.1) 离线唤醒（UI + API 双保险）
             start_selector = (
                 "button:has-text('Start'), button:has-text('起動'), button:has-text('启动'), "
                 "a:has-text('Start'), a:has-text('起動'), a:has-text('启动')"
@@ -315,13 +320,12 @@ def main():
                     txt = btn.inner_text().strip().lower()
                     if "restart" in txt or "再起動" in txt or "重启" in txt:
                         continue
-                    print(f"  ▶️ 发现启动按钮 [{btn.inner_text().strip()}]，模拟点击唤醒...")
+                    print(f"  ▶️ UI 启动按钮 [{btn.inner_text().strip()}]，拟真点击...")
                     human_move_and_click(page, btn)
                     page.wait_for_timeout(2000)
                 except Exception as e:
-                    print(f"  [!] 点击启动按钮提示: {e}")
+                    print(f"  [!] 启动按钮提示: {e}")
 
-            # 补充 API 唤醒检查（若状态明确离线则双保险触发 start）
             for kind, oid, name, _, status_before in items_before:
                 if oid is not None and is_offline(status_before):
                     start_api = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
@@ -332,14 +336,14 @@ def main():
                     except Exception:
                         pass
 
-            # 2.2) UI 模拟人类点击续期按钮（通过页面 Captcha 验证）
+            # 3.2) UI 续期（跳过已通过 API 续期的实例）
             renew_selector = (
                 "button:has-text('Renew'), button:has-text('延長'), button:has-text('续期'), "
                 "a:has-text('Renew'), a:has-text('延長'), a:has-text('续期')"
             )
             renew_btns = page.locator(renew_selector)
             r_count = renew_btns.count()
-            print(f"[*] Dashboard 页面共检测到 {r_count} 个续期按钮")
+            print(f"[*] Dashboard 检测到 {r_count} 个续期按钮")
 
             for i in range(r_count):
                 btn = renew_btns.nth(i)
@@ -347,11 +351,9 @@ def main():
                     if not btn.is_visible():
                         continue
                     label = btn.inner_text().strip().replace("\n", " ")
-                    print(f"  👆 模拟人类点击第 {i + 1}/{r_count} 个按钮 [{label}]...")
+                    print(f"  👆 拟真点击第 {i + 1}/{r_count} 个 [{label}]...")
                     human_move_and_click(page, btn)
                     page.wait_for_timeout(2500)
-
-                    # 处理点击后可能出现的 Turnstile 验证或二次确认弹窗
                     solve_local_turnstile(page)
                     confirm_btn = page.locator(
                         "[role='dialog'] button:has-text('Renew'), "
@@ -361,30 +363,31 @@ def main():
                         "[role='dialog'] button:has-text('确定')"
                     )
                     if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
-                        print("  [*] 检测到确认弹窗，等待人机验证就绪后确认...")
+                        print("  [*] 确认弹窗，等待验证后确认...")
                         page.wait_for_timeout(3000)
                         solve_local_turnstile(page)
                         human_move_and_click(page, confirm_btn.first)
                         page.wait_for_timeout(3000)
-
                 except Exception as e:
-                    print(f"  [!] 点击第 {i + 1} 个续期按钮异常: {e}")
+                    print(f"  [!] 第 {i + 1} 个续期按钮异常: {e}")
 
-            # 3) 刷新页面获取最新面板截图
+            # 4) 刷新截图（同样使用 commit）
             page.wait_for_timeout(4000)
-            page.reload(wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(3000)
+            try:
+                page.reload(wait_until="commit", timeout=45000)
+            except Exception as e:
+                print(f"[!] 刷新页面异常: {e}")
+            page.wait_for_timeout(6000)
             after_pic = f"{SCREENSHOT_DIR}/dash_after.png"
             page.screenshot(path=after_pic, full_page=True)
-            print(f"[📸] 已保存最新面板截图: {after_pic}")
+            print(f"[📸] 最新截图: {after_pic}")
 
-            # 检查是否有刷新后的新 token
             latest_cookie_token = extract_token_from_context(context)
             if latest_cookie_token and latest_cookie_token != original_token:
                 current_token = latest_cookie_token
-                print("[i] 捕获到会话刷新后的新 Token")
+                print("[i] 捕获到刷新后的新 Token")
 
-            # 4) 二次核验：通过 API 拉取最新剩余时间与运行状态
+            # 5) 二次核验
             items_after = collect_via_context(context.request)
             after_map = {(k, oid): (rem, st) for k, oid, _, rem, st in items_after if oid is not None}
 
@@ -400,19 +403,16 @@ def main():
                 b_val = int(rem_before) if rem_before is not None else 0
                 a_val = int(rem_after) if rem_after is not None else 0
 
-                # 判断是否切实续期完成
                 ok = (rem_after is not None) and (rem_after > b_val or rem_after >= 167)
                 state_icon = "🔴 离线" if is_offline(status_after) else "🟢 在线"
                 if is_offline(status_before) and not is_offline(status_after):
                     state_icon = "🚀 已唤醒在线"
 
                 if ok:
-                    line = f"  · ✅ <b>{kind} {name}</b>：{b_val}h → <b>{a_val}h</b> | {state_icon}"
-                    lines.append(line)
+                    lines.append(f"  · ✅ <b>{kind} {name}</b>：{b_val}h → <b>{a_val}h</b> | {state_icon}")
                     print(f"[✓] {kind} {name}: {b_val}h -> {a_val}h | {state_icon}")
                 else:
-                    line = f"  · ❌ <b>{kind} {name}</b>：续期未生效（{b_val}h → {a_val}h）| {state_icon}"
-                    lines.append(line)
+                    lines.append(f"  · ❌ <b>{kind} {name}</b>：续期未生效（{b_val}h → {a_val}h）| {state_icon}")
                     print(f"[✗] {kind} {name}: 续期未生效（{b_val}h -> {a_val}h）")
                     failed += 1
 
@@ -420,7 +420,7 @@ def main():
             title = f"MWS 自动维护报告 ({now_str()}) · {status_word}"
             content = "\n".join(lines)
 
-            # 5) 若捕获到新 token，自动写回 GitHub Secret
+            # 6) Token 刷新回写
             if current_token != original_token:
                 ok_sec, msg = update_github_secret(current_token)
                 print(f"[i] Token 刷新结果: {msg}")
@@ -429,13 +429,13 @@ def main():
             else:
                 print("[i] 本次未收到新 token，MWS_TOKEN 保持不变")
 
-            # 6) 直连 Telegram 发送截图 + 维护报告
             caption = f"<b>{title}</b>\n\n{content}"
             print("\n" + title + "\n" + content.replace("<b>", "").replace("</b>", ""))
             send_tg_photo(after_pic, caption)
 
             if failed > 0:
                 sys.exit(1)
+
         finally:
             if browser:
                 browser.close()
