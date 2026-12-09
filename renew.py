@@ -179,10 +179,25 @@ async def try_api_renew(ctx, items_before):
     return renewed
 
 async def find_and_click_renew_buttons(page):
+    """先切换标签页，再遍历续期按钮"""
     pat = re.compile(r"renew|延長|续期|更新|extend", re.I)
     exclude = re.compile(r"restart|再起動|重启|start|起動|启动", re.I)
+
+    # 切换侧边栏标签
+    tabs = page.locator("nav a, aside a, [role='tab'], [role='menuitem']")
+    for t in range(await tabs.count()):
+        tab = tabs.nth(t)
+        try:
+            if not await tab.is_visible(): continue
+            tab_txt = (await tab.inner_text()).strip().lower()
+            if any(k in tab_txt for k in ["web", "site", "minecraft"]):
+                print(f"    -> 切换到标签页: [{tab_txt}]")
+                await tab.click()
+                await page.wait_for_timeout(3000)
+        except Exception: continue
+
+    # 遍历续期按钮
     candidates = page.locator("button, a, [role='button'], [role='menuitem']")
-    
     for j in range(await candidates.count()):
         btn = candidates.nth(j)
         try:
@@ -191,12 +206,12 @@ async def find_and_click_renew_buttons(page):
             if pat.search(btn_txt) and not exclude.search(btn_txt):
                 print(f"    👆 发现续期按钮 [{btn_txt}]")
                 try:
-                    async with page.context.expect_page(timeout=8000) as new_page_info:
+                    async with page.context.expect_page(timeout=6000) as new_page_info:
                         await btn.click(force=True)
                     new_page = await new_page_info.value
                     await new_page.wait_for_load_state("commit", timeout=15000)
                     await new_page.wait_for_timeout(3000)
-                    print(f"    [*] 新标签页已打开: {new_page.url}")
+                    print(f"    [*] 新标签页: {new_page.url}")
                     await safe_handle_turnstile(new_page)
                     confirm = new_page.locator("button:has-text('Renew'), button:has-text('確認'), button:has-text('确定')")
                     if await confirm.count() > 0:
@@ -204,7 +219,7 @@ async def find_and_click_renew_buttons(page):
                         await new_page.wait_for_timeout(3000)
                     await new_page.close()
                 except Exception:
-                    print(f"    [i] 未检测到新标签页，在当前页面处理")
+                    print(f"    [i] 在当前页面处理")
                     await page.wait_for_timeout(3000)
                     await safe_handle_turnstile(page)
                 return True
