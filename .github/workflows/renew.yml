@@ -23,30 +23,26 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装内核级反检测浏览器与虚拟显示器
+      - name: 🛠️ 安装依赖
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
-          pip install requests patchright
+          pip install requests patchright patchright-turnstile deflare
           patchright install chromium --with-deps
 
-      - name: 安装依赖
-        run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
-          pip install requests patchright patchright-turnstile
-          patchright install chromium --with-deps
-
-      - name: 运行续期
+      - name: 🚀 运行续期 (Xvfb 有头模式)
         env:
           MWS_TOKEN: ${{ secrets.MWS_TOKEN }}
-          PEAK_API_KEY: ${{ secrets.PEAK_API_KEY }}   # 外置解算 API 密钥
-          NODE_LINK: ${{ secrets.NODE_LINK }}         # 可选：API 代理出口
+          PEAK_API_KEY: ${{ secrets.PEAK_API_KEY }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GH_PAT: ${{ secrets.GH_PAT }}
           TZ: Asia/Shanghai
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 renew.py
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" \
+            python3 renew.py
 
-      - name: 📸 归档 Dashboard 执行截图
+      - name: 📸 归档截图
         if: always()
         uses: actions/upload-artifact@v4
         with:
