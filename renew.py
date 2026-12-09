@@ -1,257 +1,128 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MWS (cloud.m-ws.cc) 自动续期脚本
+MWS (cloud.m-ws.cc) 自动续期与离线唤醒脚本 (内核级反检测浏览器 + 原生 TG 图文直连版)
 
-原理（2026-12 新版）：
-  Bot/Site 有 7 天倒计时，到期自动停止。
-  续期 = POST /api/bots|{sites}/{id}/renew
-  请求体必须带 Cloudflare Turnstile token：
-      {"turnstile_token": "<cf-turnstile-response>"}
-  否则返回 403 captcha_required：
-      延長には画面での確認が必要です。ダッシュボードから延長してください。
-
-  前端流程：
-    1. GET /api/auth/me → turnstile_site_key
-    2. 用 sitekey + action=renew 解 Turnstile
-    3. POST renew 带 turnstile_token
-
-  本脚本用打码平台（2captcha / CapMonster / CapSolver）解 Turnstile，
-  每周一、三、五跑一次，把所有 Bot/Site 全部续期。
-
-登录态：__Host-mrtcloud_token（JWT，约 26 天有效）。
-  每次成功请求若服务端通过 Set-Cookie 下发新 token，脚本会自动捕获，
-  并在续期成功后用 GitHub CLI 把新 token 写回仓库 Secret MWS_TOKEN
-  （需额外配置 GH_PAT）。
-
-通知：走 notify-gateway（notify.py 上报结构化结果，网关统一发邮件 + Telegram）。
-  仓库只需配 NOTIFY_URL / NOTIFY_TOKEN，不内置 SMTP / TG。
-
-依赖：requests（pip install requests）；更新 Secret 需要 gh CLI（GitHub Actions 自带）
-
-Secrets：
-  MWS_TOKEN          必填  登录 cookie 值
-  CAPTCHA_API_KEY    必填  打码平台 API Key（2captcha / CapMonster / CapSolver）
-  CAPTCHA_PROVIDER   可选  2captcha | capmonster | capsolver  默认 2captcha
-  NOTIFY_URL         可选  通知网关
-  NOTIFY_TOKEN       可选  通知网关 token
-  GH_PAT             可选  用于自动刷新 MWS_TOKEN Secret
+核心方案说明：
+1. 舍弃外部通知网关：原生直连 Telegram Bot API，每次执行后直接向您的 TG 发送文字报告与 Dashboard 最新状态截图。
+2. 不依赖任何打码平台：
+   - MWS 面板已限制纯接口续期（返回 403 captcha_required），必须在 Dashboard 画面中完成验证。
+   - 本脚本弃用易被识别的常规无头模式，改用 Patchright（Chromium 底层源码级去特征驱动）配合 Linux Xvfb 虚拟有头显示器（headed 模式）及人类拟真鼠标轨迹/延迟，使 Cloudflare Turnstile / 前端人机校验在本地无感自动通过。
+3. 双重验证与离线守护：自动检测离线实例并发送启动指令；续期后通过接口二次核验剩余时间（重置回 168h）及在线状态。
 """
+
 import os
 import sys
 import json
 import time
+import random
 import subprocess
-import urllib.error
 from datetime import datetime
 import requests
-from notify import notify
 
-API = "https://cloud.m-ws.cc/api"
-PAGE_URL = "https://cloud.m-ws.cc/dash"
-# Cloudflare 对 Python 默认 UA 返回 403 (error 1010)，需伪装成浏览器
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+# 优先使用内核级反检测驱动 patchright，本地调试未安装时自动回退到 playwright
+try:
+    from patchright.sync_api import sync_playwright
+    DRIVER_NAME = "Patchright (内核级反检测)"
+except ImportError:
+    from playwright.sync_api import sync_playwright
+    DRIVER_NAME = "Playwright"
+
+BASE_URL = "https://cloud.m-ws.cc"
+DASH_URL = f"{BASE_URL}/dash"
+API = f"{BASE_URL}/api"
 COOKIE_NAME = "__Host-mrtcloud_token"
-
-# 打码平台配置
-CAPTCHA_PROVIDER = (os.environ.get("CAPTCHA_PROVIDER") or "2captcha").strip().lower()
-CAPTCHA_API_KEY = (os.environ.get("CAPTCHA_API_KEY")
-                   or os.environ.get("TWOCAPTCHA_API_KEY")
-                   or os.environ.get("CAPMONSTER_API_KEY")
-                   or os.environ.get("CAPSOLVER_API_KEY")
-                   or "").strip()
-
-# 各平台 createTask / getResult 端点
-_CAPTCHA_ENDPOINTS = {
-    "2captcha": {
-        "create": "https://api.2captcha.com/createTask",
-        "result": "https://api.2captcha.com/getTaskResult",
-        "task_type": "TurnstileTaskProxyless",
-    },
-    "capmonster": {
-        "create": "https://api.capmonster.cloud/createTask",
-        "result": "https://api.capmonster.cloud/getTaskResult",
-        "task_type": "TurnstileTaskProxyless",
-    },
-    "capsolver": {
-        "create": "https://api.capsolver.com/createTask",
-        "result": "https://api.capsolver.com/getTaskResult",
-        "task_type": "AntiTurnstileTaskProxyLess",
-    },
-}
-
-
-def http(path, method="GET", token=None, json_body=None):
-    """请求 API，返回 (status_code, body, new_token)。
-
-    new_token：若响应 Set-Cookie 中带有刷新后的 __Host-mrtcloud_token 则返回该值，
-    否则返回 None。网络异常返回 (0, 错误信息, None)。
-    """
-    headers = {"User-Agent": UA}
-    if token:
-        headers["Cookie"] = COOKIE_NAME + "=" + token
-    if method != "GET":
-        headers["Content-Type"] = "application/json"
-    try:
-        kwargs = {"headers": headers, "timeout": 30}
-        if json_body is not None:
-            kwargs["json"] = json_body
-        resp = requests.request(method, API + path, **kwargs)
-        new_token = None
-        if COOKIE_NAME in resp.cookies:
-            new_token = resp.cookies.get(COOKIE_NAME)
-        if not new_token:
-            set_cookie = resp.headers.get("Set-Cookie") or ""
-            for part in set_cookie.split(","):
-                if COOKIE_NAME + "=" in part:
-                    val = part.split(COOKIE_NAME + "=", 1)[1].split(";")[0].strip()
-                    if val:
-                        new_token = val
-                        break
-        return resp.status_code, resp.text, new_token
-    except requests.RequestException as e:
-        return 0, str(e), None
+SCREENSHOT_DIR = "./screenshots"
 
 
 def now_str():
-    """本地时间（workflow 里设 TZ=Asia/Shanghai 则显示北京时间）。"""
-    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+    """本地时间（workflow 中设 TZ=Asia/Shanghai 则显示北京时间）。"""
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def solve_turnstile(sitekey, action="renew"):
-    """用打码平台解 Cloudflare Turnstile，返回 token 字符串。
+def clean_and_ensure_dir(path):
+    """清理历史截图并确保目录存在。"""
+    if os.path.exists(path):
+        for f in os.listdir(path):
+            fp = os.path.join(path, f)
+            if os.path.isfile(fp):
+                try:
+                    os.unlink(fp)
+                except Exception:
+                    pass
+    else:
+        os.makedirs(path)
 
-    失败抛 RuntimeError。
-    """
-    if not CAPTCHA_API_KEY:
-        raise RuntimeError(
-            "未配置 CAPTCHA_API_KEY（或 TWOCAPTCHA_API_KEY / CAPMONSTER_API_KEY / CAPSOLVER_API_KEY）。"
-            "平台已强制 Turnstile，无打码 Key 无法自动续期。"
-        )
-    ep = _CAPTCHA_ENDPOINTS.get(CAPTCHA_PROVIDER)
-    if not ep:
-        raise RuntimeError(
-            "不支持的 CAPTCHA_PROVIDER={!r}，可选: 2captcha / capmonster / capsolver".format(
-                CAPTCHA_PROVIDER
-            )
-        )
 
-    task = {
-        "type": ep["task_type"],
-        "websiteURL": PAGE_URL,
-        "websiteKey": sitekey,
-    }
-    # 2captcha / CapMonster 支持 action；CapSolver 用 metadata
-    if CAPTCHA_PROVIDER in ("2captcha", "capmonster"):
-        task["action"] = action
-    elif CAPTCHA_PROVIDER == "capsolver":
-        task["metadata"] = {"action": action}
+def send_tg_message(text):
+    """原生直连 Telegram 发送纯文本消息（用于 Token 失效等无截图场景）。"""
+    tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+    if not tg_token or not tg_chat_id:
+        print("[-] 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 TG 文本推送。")
+        return False
 
-    create_payload = {
-        "clientKey": CAPTCHA_API_KEY,
-        "task": task,
-    }
-    print("[i] 向 {} 提交 Turnstile 任务 (sitekey={}… action={})".format(
-        CAPTCHA_PROVIDER, sitekey[:12], action))
+    url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
     try:
-        r = requests.post(ep["create"], json=create_payload, timeout=30, headers={"User-Agent": UA})
-        data = r.json()
+        resp = requests.post(
+            url,
+            json={"chat_id": tg_chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            print("[✓] Telegram 文本通知推送成功")
+            return True
+        print(f"[!] Telegram 文本推送失败: HTTP {resp.status_code} {resp.text}")
     except Exception as e:
-        raise RuntimeError("打码 createTask 网络异常: {}".format(e))
-
-    # 统一错误码：errorId != 0 或 status error
-    err_id = data.get("errorId", 0)
-    if err_id:
-        raise RuntimeError("打码 createTask 失败: {} {}".format(
-            data.get("errorCode") or err_id, data.get("errorDescription") or data))
-
-    task_id = data.get("taskId")
-    if not task_id:
-        raise RuntimeError("打码 createTask 未返回 taskId: {}".format(data))
-
-    # 轮询结果，最长约 120s
-    result_payload = {"clientKey": CAPTCHA_API_KEY, "taskId": task_id}
-    for attempt in range(40):
-        time.sleep(3)
-        try:
-            r = requests.post(ep["result"], json=result_payload, timeout=30, headers={"User-Agent": UA})
-            data = r.json()
-        except Exception as e:
-            print("[!] 打码 getTaskResult 网络异常 (#{})：{}".format(attempt + 1, e))
-            continue
-
-        if data.get("errorId"):
-            raise RuntimeError("打码 getTaskResult 失败: {} {}".format(
-                data.get("errorCode") or data.get("errorId"),
-                data.get("errorDescription") or data))
-
-        status = data.get("status")
-        if status == "ready":
-            sol = data.get("solution") or {}
-            token = sol.get("token") or sol.get("gRecaptchaResponse")
-            if not token:
-                raise RuntimeError("打码返回 ready 但无 token: {}".format(data))
-            print("[✓] Turnstile 已解出 (taskId={}, 耗时约 {}s)".format(
-                task_id, (attempt + 1) * 3))
-            return token
-        if status == "processing":
-            continue
-        # 未知状态
-        print("[!] 打码状态={!r} raw={}".format(status, data))
-
-    raise RuntimeError("打码超时未解出 Turnstile (taskId={})".format(task_id))
+        print(f"[!] Telegram 文本推送异常: {e}")
+    return False
 
 
-def collect(token):
-    """拉取所有 Bot / Site，返回 [(kind, id, name, remaining_hours), ...] 以及最新 token。"""
-    items = []
-    current = token
-    for kind, path, key in [("Bot", "/bots", "bots"), ("Site", "/sites", "sites")]:
-        status, body, new_token = http(path, token=current)
-        if new_token:
-            current = new_token
-        if status != 200:
-            print("[!] 获取 {} 失败: HTTP {} {}".format(path, status, body))
-            items.append((kind, None, "<列表获取失败 HTTP {}>".format(status), None))
-            continue
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            data = []
-        lst = data if isinstance(data, list) else data.get(key, [])
-        for obj in lst or []:
-            oid = obj.get("id")
-            name = obj.get("name") or obj.get("username") or "id:{}".format(oid)
-            timer = obj.get("timer") or {}
-            rem = timer.get("remaining_hours")
-            items.append((kind, oid, name, rem))
-    return items, current
+def send_tg_photo(photo_path, caption=""):
+    """原生直连 Telegram 发送面板截图与维护报告。"""
+    tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+    if not tg_token or not tg_chat_id:
+        print("[-] 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 TG 截图推送。")
+        return False
+
+    if not os.path.exists(photo_path):
+        print(f"[-] 截图文件不存在: {photo_path}")
+        return send_tg_message(caption)
+
+    url = f"https://api.telegram.org/bot{tg_token}/sendPhoto"
+    try:
+        with open(photo_path, "rb") as f:
+            resp = requests.post(
+                url,
+                data={"chat_id": tg_chat_id, "caption": caption[:1024], "parse_mode": "HTML"},
+                files={"photo": f},
+                timeout=30,
+            )
+        if resp.status_code == 200:
+            print(f"[✓] Telegram 截图推送成功: {os.path.basename(photo_path)}")
+            return True
+        print(f"[!] Telegram 截图推送失败: HTTP {resp.status_code} {resp.text}")
+        # 图片发送失败时降级发送纯文本
+        return send_tg_message(caption)
+    except Exception as e:
+        print(f"[!] Telegram 截图推送异常: {e}")
+        return send_tg_message(caption)
 
 
-def renew_one(token, kind, oid, turnstile_token):
-    """续期单个对象，返回 (ok, status, body, new_token)。
-
-    请求体必须带 turnstile_token，否则 403 captcha_required。
-    """
-    path = "/bots/{}/renew".format(oid) if kind == "Bot" else "/sites/{}/renew".format(oid)
-    status, body, new_token = http(
-        path, method="POST", token=token,
-        json_body={"turnstile_token": turnstile_token},
-    )
-    return (status == 200), status, body, new_token
+def extract_token_from_context(context):
+    """从浏览器上下文 Cookie 中提取最新的 __Host-mrtcloud_token。"""
+    for c in context.cookies():
+        if c.get("name") == COOKIE_NAME and c.get("value"):
+            return c["value"]
+    return None
 
 
 def update_github_secret(new_token):
-    """把新 token 写回 GitHub Secret MWS_TOKEN。
-
-    需要环境变量 GH_PAT（具有 repo 或 Secrets: Write 权限的 Personal Access Token）。
-    GitHub Actions 的 GITHUB_TOKEN 无法更新 repository secrets，因此必须使用 PAT。
-    返回 (success: bool, message: str)
-    """
+    """把刷新后的新 token 自动写回 GitHub Secret MWS_TOKEN。"""
     pat = (os.environ.get("GH_PAT") or "").strip()
     if not pat:
-        return False, "未配置 GH_PAT，跳过自动更新 Secret（请添加具有 secrets 写权限的 PAT）"
+        return False, "未配置 GH_PAT，跳过自动更新 Secret"
 
     env = os.environ.copy()
     env["GH_TOKEN"] = pat
@@ -264,26 +135,92 @@ def update_github_secret(new_token):
             timeout=30,
         )
         if result.returncode == 0:
-            return True, "已通过 gh secret set 更新 MWS_TOKEN"
+            return True, "已通过 gh secret set 自动更新 MWS_TOKEN"
         err = (result.stderr or result.stdout or "").strip()
-        return False, "gh secret set 失败 (exit {}): {}".format(result.returncode, err)
-    except FileNotFoundError:
-        return False, "未找到 gh 命令（GitHub Actions 环境应自带）"
-    except subprocess.TimeoutExpired:
-        return False, "gh secret set 超时"
+        return False, f"gh secret set 失败 (exit {result.returncode}): {err}"
     except Exception as e:
-        return False, "更新 Secret 异常: {}".format(e)
+        return False, f"更新 Secret 异常: {e}"
 
 
-def _report(level, title, content, details):
-    """上报 notify-gateway；失败只打日志，不阻断续期主流程。"""
-    try:
-        notify(title, content, level=level, details=details)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        print("::warning::通知上报失败 HTTP {}: {}".format(e.code, body))
-    except Exception as e:
-        print("::warning::通知上报失败: {}".format(e))
+def human_move_and_click(page, locator):
+    """模拟人类自然轨迹移动鼠标并点击目标元素，降低人机风控拦截率。"""
+    box = locator.bounding_box()
+    if box:
+        target_x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+        target_y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
+        page.mouse.move(
+            target_x + random.uniform(-60, 60),
+            target_y + random.uniform(-40, 40),
+            steps=random.randint(8, 15),
+        )
+        page.wait_for_timeout(random.randint(150, 350))
+        page.mouse.move(target_x, target_y, steps=random.randint(5, 10))
+        page.wait_for_timeout(random.randint(100, 250))
+        page.mouse.click(target_x, target_y)
+    else:
+        locator.click()
+
+
+def solve_local_turnstile(page):
+    """
+    本地无感处理 Cloudflare Turnstile 验证框（无需任何第三方打码平台）。
+    结合 Patchright + Xvfb 虚拟显示器，大多数情况下 Turnstile 会自动通过或只需一次真实坐标点击。
+    """
+    for attempt in range(3):
+        clicked = False
+        for frame in page.frames:
+            if "challenges.cloudflare.com" in frame.url:
+                try:
+                    # 等待 iframe 加载稳定
+                    page.wait_for_timeout(2000)
+                    cb = frame.locator("input[type='checkbox'], .cb-lb, #challenge-stage")
+                    if cb.count() > 0:
+                        print(f"[*] 检测到 Cloudflare 人机验证框 (第 {attempt + 1} 次尝试)，模拟真实点击...")
+                        human_move_and_click(page, cb.first)
+                        clicked = True
+                        page.wait_for_timeout(4500)
+                        break
+                except Exception as e:
+                    print(f"[!] 验证框交互提示: {e}")
+        if not clicked:
+            break
+
+
+def collect_via_context(api_context):
+    """通过浏览器共享上下文拉取所有 Bot / Site 的剩余时间和运行状态。"""
+    items = []
+    for kind, path, key in [("Bot", "/bots", "bots"), ("Site", "/sites", "sites")]:
+        try:
+            resp = api_context.get(API + path, timeout=30000)
+            if not resp.ok:
+                print(f"[!] 获取 {path} 失败: HTTP {resp.status}")
+                items.append((kind, None, f"<列表获取失败 HTTP {resp.status}>", None, "unknown"))
+                continue
+            data = resp.json()
+        except Exception as e:
+            print(f"[!] 获取 {path} 异常: {e}")
+            items.append((kind, None, "<列表获取异常>", None, "unknown"))
+            continue
+
+        lst = data if isinstance(data, list) else data.get(key, [])
+        for obj in lst or []:
+            oid = obj.get("id")
+            name = obj.get("name") or obj.get("username") or f"id:{oid}"
+            timer = obj.get("timer") or {}
+            rem = timer.get("remaining_hours")
+
+            raw_status = obj.get("status", obj.get("state", ""))
+            if isinstance(raw_status, bool):
+                status = "online" if raw_status else "offline"
+            else:
+                status = str(raw_status).lower() or ("online" if obj.get("is_online") else "unknown")
+
+            items.append((kind, oid, name, rem, status))
+    return items
+
+
+def is_offline(status_str):
+    return status_str in ["offline", "stopped", "0", "false", "suspended", "exited"]
 
 
 def main():
@@ -292,143 +229,217 @@ def main():
         print("[✗] 环境变量 MWS_TOKEN 未设置")
         sys.exit(1)
 
-    if not CAPTCHA_API_KEY:
-        print("[✗] 环境变量 CAPTCHA_API_KEY 未设置")
-        print("    平台已强制 Cloudflare Turnstile 人机验证，")
-        print("    自动续期必须配置打码平台 Key（2captcha / CapMonster / CapSolver）。")
-        print("    详见 README。")
-        sys.exit(1)
-
+    clean_and_ensure_dir(SCREENSHOT_DIR)
     current_token = original_token
+    print(f"[*] 正在启动浏览器引擎: {DRIVER_NAME}")
 
-    # 0) 验证 token + 拿 turnstile_site_key
-    status, body, new_token = http("/auth/me", token=current_token)
-    if new_token:
-        current_token = new_token
-        print("[i] /auth/me 返回了新 token，已捕获")
-
-    if status == 401:
-        title = "⚠️ MWS token 已失效 ({})".format(now_str())
-        content = ("请重新登录 cloud.m-ws.cc，F12 抓取 __Host-mrtcloud_token，"
-                   "更新到 GitHub Secret MWS_TOKEN")
-        print(title)
-        print(content)
-        _report("failed", title, content, None)
-        sys.exit(1)
-    if status != 200:
-        print("[✗] 验证 token 异常: HTTP {} {}".format(status, body))
-        sys.exit(1)
-
-    try:
-        me = json.loads(body)
-    except (json.JSONDecodeError, AttributeError):
-        me = {}
-    who = me.get("username") or "?"
-    sitekey = (me.get("turnstile_site_key") or "").strip()
-    print("[✓] 登录有效: {}".format(who))
-    if not sitekey:
-        print("[✗] /auth/me 未返回 turnstile_site_key，无法解验证码")
-        print("    响应片段: {}".format(body[:300]))
-        sys.exit(1)
-    print("[i] turnstile_site_key = {}…".format(sitekey[:16]))
-    print("[i] 打码平台 = {} (key={}…)".format(CAPTCHA_PROVIDER, CAPTCHA_API_KEY[:6]))
-
-    # 1) 拉取列表
-    items, current_token = collect(current_token)
-    if not items:
-        title = "MWS 续期报告 ({}) · 无对象".format(now_str())
-        print(title)
-        _report("success", title, "账号下没有 Bot / Site，跳过。", None)
-        return
-
-    lines = []
-    failed = 0
-    detail_items = []
-
-    for kind, oid, name, rem in items:
-        if oid is None:
-            lines.append("  · {} {}：列表获取失败".format(kind, name))
-            detail_items.append({"id": "unknown", "name": name, "status": "failed",
-                                 "error": "列表获取失败"})
-            failed += 1
-            continue
-
-        # 每个对象单独解一次 Turnstile（token 单次有效）
+    with sync_playwright() as p:
+        browser = None
         try:
-            ts_token = solve_turnstile(sitekey, action="renew")
-        except Exception as e:
-            err = "Turnstile 求解失败: {}".format(e)
-            lines.append("  · {} {}：{}".format(kind, name, err))
-            detail_items.append({"id": str(oid), "name": name, "status": "failed",
-                                 "error": err})
-            failed += 1
-            print("[✗] {} {} (id:{}) {}".format(kind, name, oid, err))
-            continue
+            # 在 Linux Xvfb 环境下使用 headless=False（真有头模式）可彻底规避无头指纹检测
+            use_headless = False if os.environ.get("DISPLAY") else True
+            browser = p.chromium.launch(
+                headless=use_headless,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--window-size=1366,900",
+                ],
+            )
+            context = browser.new_context(
+                viewport={"width": 1366, "height": 900},
+                locale="ja-JP",
+            )
 
-        ok, status, body, new_token = renew_one(current_token, kind, oid, ts_token)
-        if new_token:
-            current_token = new_token
-            print("[i] 续期 {} 时捕获到新 token".format(name))
+            # 注入登录态 Cookie
+            context.add_cookies([{
+                "name": COOKIE_NAME,
+                "value": original_token,
+                "domain": "cloud.m-ws.cc",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True,
+                "sameSite": "Lax",
+            }])
 
-        rem_txt = "，续期前剩 {}h".format(int(rem)) if rem is not None else ""
-        if ok:
-            lines.append("  · {} {}：续期成功{}".format(kind, name, rem_txt))
-            msg = rem_txt.strip().lstrip("，") if rem is not None else ""
-            detail_items.append({"id": str(oid), "name": name, "status": "success",
-                                 "message": msg})
-            print("[✓] {} {} (id:{}) 续期成功{}".format(kind, name, oid, rem_txt))
-        else:
-            # 若仍报 captcha_required，可能是 token 被拒或过期
-            lines.append("  · {} {}：续期失败 HTTP {} {}".format(
-                kind, name, status, body.strip()[:200]))
-            detail_items.append({"id": str(oid), "name": name, "status": "failed",
-                                 "error": "HTTP {} {}".format(status, body.strip()[:200])})
-            failed += 1
-            print("[✗] {} {} (id:{}) 续期失败 HTTP {} {}".format(
-                kind, name, oid, status, body.strip()[:120]))
+            page = context.new_page()
 
-    # 2) 汇总 + 通知
-    total = len(items)
-    success = total - failed
-    level = "success" if failed == 0 else "partial"
-    status_word = "完成" if failed == 0 else "部分失败"
-    title = "MWS 续期报告 ({}) · {}".format(now_str(), status_word)
-    content = "\n".join(lines)
-    print("\n" + title + "\n" + content)
+            # 0) 验证 token 有效性
+            resp = context.request.get(f"{API}/auth/me", timeout=30000)
+            if resp.status == 401:
+                title = f"⚠️ <b>MWS Token 已失效</b> ({now_str()})"
+                msg = (
+                    f"{title}\n\n"
+                    f"请重新登录 <a href='{DASH_URL}'>cloud.m-ws.cc/dash</a>，"
+                    f"F12 抓取 <code>__Host-mrtcloud_token</code> 并更新到 GitHub Secret <code>MWS_TOKEN</code>。"
+                )
+                print(msg)
+                send_tg_message(msg)
+                sys.exit(1)
+            if not resp.ok:
+                print(f"[✗] 验证 token 异常: HTTP {resp.status}")
+                sys.exit(1)
 
-    # 3) 若捕获到新 token，自动写回 GitHub Secret
-    token_updated = False
-    token_update_msg = ""
-    if current_token != original_token:
-        ok, msg = update_github_secret(current_token)
-        token_updated = ok
-        token_update_msg = msg
-        if ok:
-            print("[✓] {}".format(msg))
-            content += "\n\n[自动更新] MWS_TOKEN 已刷新并写回 GitHub Secret"
-        else:
-            print("[!] {}".format(msg))
-            content += "\n\n[自动更新] 捕获到新 token，但写回 Secret 失败: {}".format(msg)
-    else:
-        print("[i] 本次未收到新 token（服务端可能未刷新 cookie），MWS_TOKEN 保持不变")
+            try:
+                who = resp.json().get("username", "?")
+            except Exception:
+                who = "?"
+            print(f"[✓] 登录有效: {who} (运行模式: {'Xvfb 虚拟显示器' if not use_headless else 'Headless'})")
 
-    _report(
-        level,
-        title,
-        content,
-        {
-            "total": total,
-            "success": success,
-            "failed": failed,
-            "details": detail_items,
-            "token_refreshed": current_token != original_token,
-            "token_secret_updated": token_updated,
-            "token_update_message": token_update_msg,
-            "captcha_provider": CAPTCHA_PROVIDER,
-        },
-    )
-    if failed:
-        sys.exit(1)
+            # 1) 获取维护前状态
+            items_before = collect_via_context(context.request)
+            if not items_before:
+                msg = f"<b>MWS 维护报告</b> ({now_str()})\n\n账号下暂无 Bot / Site，跳过本次执行。"
+                print(msg)
+                send_tg_message(msg)
+                return
+
+            # 2) 打开 Dashboard 真实界面 (/dash)
+            print(f"[*] 正在打开控制面板: {DASH_URL}")
+            page.goto(DASH_URL, wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(3500)
+            solve_local_turnstile(page)
+            page.screenshot(path=f"{SCREENSHOT_DIR}/dash_before.png", full_page=True)
+
+            # 2.1) 离线检查与 UI 启动唤醒
+            start_selector = (
+                "button:has-text('Start'), button:has-text('起動'), button:has-text('启动'), "
+                "a:has-text('Start'), a:has-text('起動'), a:has-text('启动')"
+            )
+            start_btns = page.locator(start_selector)
+            for i in range(start_btns.count()):
+                btn = start_btns.nth(i)
+                try:
+                    if not btn.is_visible():
+                        continue
+                    txt = btn.inner_text().strip().lower()
+                    if "restart" in txt or "再起動" in txt or "重启" in txt:
+                        continue
+                    print(f"  ▶️ 发现启动按钮 [{btn.inner_text().strip()}]，模拟点击唤醒...")
+                    human_move_and_click(page, btn)
+                    page.wait_for_timeout(2000)
+                except Exception as e:
+                    print(f"  [!] 点击启动按钮提示: {e}")
+
+            # 补充 API 唤醒检查（若状态明确离线则双保险触发 start）
+            for kind, oid, name, _, status_before in items_before:
+                if oid is not None and is_offline(status_before):
+                    start_api = f"/bots/{oid}/start" if kind == "Bot" else f"/sites/{oid}/start"
+                    try:
+                        s_resp = context.request.post(API + start_api)
+                        if s_resp.ok:
+                            print(f"  -> [API] 已向离线实例 {kind} [{name}] 发送启动指令")
+                    except Exception:
+                        pass
+
+            # 2.2) UI 模拟人类点击续期按钮（通过页面 Captcha 验证）
+            renew_selector = (
+                "button:has-text('Renew'), button:has-text('延長'), button:has-text('续期'), "
+                "a:has-text('Renew'), a:has-text('延長'), a:has-text('续期')"
+            )
+            renew_btns = page.locator(renew_selector)
+            r_count = renew_btns.count()
+            print(f"[*] Dashboard 页面共检测到 {r_count} 个续期按钮")
+
+            for i in range(r_count):
+                btn = renew_btns.nth(i)
+                try:
+                    if not btn.is_visible():
+                        continue
+                    label = btn.inner_text().strip().replace("\n", " ")
+                    print(f"  👆 模拟人类点击第 {i + 1}/{r_count} 个按钮 [{label}]...")
+                    human_move_and_click(page, btn)
+                    page.wait_for_timeout(2500)
+
+                    # 处理点击后可能出现的 Turnstile 验证或二次确认弹窗
+                    solve_local_turnstile(page)
+                    confirm_btn = page.locator(
+                        "[role='dialog'] button:has-text('Renew'), "
+                        "[role='dialog'] button:has-text('延長'), "
+                        "[role='dialog'] button:has-text('Confirm'), "
+                        "[role='dialog'] button:has-text('確認'), "
+                        "[role='dialog'] button:has-text('确定')"
+                    )
+                    if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
+                        print("  [*] 检测到确认弹窗，等待人机验证就绪后确认...")
+                        page.wait_for_timeout(3000)
+                        solve_local_turnstile(page)
+                        human_move_and_click(page, confirm_btn.first)
+                        page.wait_for_timeout(3000)
+
+                except Exception as e:
+                    print(f"  [!] 点击第 {i + 1} 个续期按钮异常: {e}")
+
+            # 3) 刷新页面获取最新面板截图
+            page.wait_for_timeout(4000)
+            page.reload(wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(3000)
+            after_pic = f"{SCREENSHOT_DIR}/dash_after.png"
+            page.screenshot(path=after_pic, full_page=True)
+            print(f"[📸] 已保存最新面板截图: {after_pic}")
+
+            # 检查是否有刷新后的新 token
+            latest_cookie_token = extract_token_from_context(context)
+            if latest_cookie_token and latest_cookie_token != original_token:
+                current_token = latest_cookie_token
+                print("[i] 捕获到会话刷新后的新 Token")
+
+            # 4) 二次核验：通过 API 拉取最新剩余时间与运行状态
+            items_after = collect_via_context(context.request)
+            after_map = {(k, oid): (rem, st) for k, oid, _, rem, st in items_after if oid is not None}
+
+            lines = []
+            failed = 0
+            for kind, oid, name, rem_before, status_before in items_before:
+                if oid is None:
+                    lines.append(f"  · ❌ {kind} {name}：列表获取失败")
+                    failed += 1
+                    continue
+
+                rem_after, status_after = after_map.get((kind, oid), (None, "unknown"))
+                b_val = int(rem_before) if rem_before is not None else 0
+                a_val = int(rem_after) if rem_after is not None else 0
+
+                # 判断是否切实续期完成
+                ok = (rem_after is not None) and (rem_after > b_val or rem_after >= 167)
+                state_icon = "🔴 离线" if is_offline(status_after) else "🟢 在线"
+                if is_offline(status_before) and not is_offline(status_after):
+                    state_icon = "🚀 已唤醒在线"
+
+                if ok:
+                    line = f"  · ✅ <b>{kind} {name}</b>：{b_val}h → <b>{a_val}h</b> | {state_icon}"
+                    lines.append(line)
+                    print(f"[✓] {kind} {name}: {b_val}h -> {a_val}h | {state_icon}")
+                else:
+                    line = f"  · ❌ <b>{kind} {name}</b>：续期未生效（{b_val}h → {a_val}h）| {state_icon}"
+                    lines.append(line)
+                    print(f"[✗] {kind} {name}: 续期未生效（{b_val}h -> {a_val}h）")
+                    failed += 1
+
+            status_word = "全部完成" if failed == 0 else "部分失败"
+            title = f"MWS 自动维护报告 ({now_str()}) · {status_word}"
+            content = "\n".join(lines)
+
+            # 5) 若捕获到新 token，自动写回 GitHub Secret
+            if current_token != original_token:
+                ok_sec, msg = update_github_secret(current_token)
+                print(f"[i] Token 刷新结果: {msg}")
+                if ok_sec:
+                    content += "\n\n🔄 <i>检测到会话刷新，MWS_TOKEN 已自动更新</i>"
+            else:
+                print("[i] 本次未收到新 token，MWS_TOKEN 保持不变")
+
+            # 6) 直连 Telegram 发送截图 + 维护报告
+            caption = f"<b>{title}</b>\n\n{content}"
+            print("\n" + title + "\n" + content.replace("<b>", "").replace("</b>", ""))
+            send_tg_photo(after_pic, caption)
+
+            if failed > 0:
+                sys.exit(1)
+        finally:
+            if browser:
+                browser.close()
+                print("[*] 已释放浏览器进程。")
 
 
 if __name__ == "__main__":

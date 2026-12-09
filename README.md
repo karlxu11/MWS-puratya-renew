@@ -1,83 +1,38 @@
-# MWS 自动续期（puratya-renew）
+# MWS 自动续期与离线唤醒（puratya-renew）
 
-[cloud.m-ws.cc](https://cloud.m-ws.cc)（MWS）的 Bot / 网站有 **7 天倒计时**，到期会自动停止。点一下 `Renew` 按钮就能把倒计时重置回 7 天。
+[cloud.m-ws.cc](https://cloud.m-ws.cc/dash)（MWS）的 Bot / 网站有 **7 天倒计时**，到期会自动停止。
 
-这个项目帮你**每周一、三、五自动点续期**，让你挂在上面的 Bot / 网站永不停止。
+## 核心技术方案（无通知网关 · 无打码平台）
 
-> ⚠️ **2026-12 平台更新**：续期接口已强制 Cloudflare Turnstile 人机验证。  
-> 纯 API 请求会返回 `403 captcha_required`（「延長には画面での確認が必要です」）。  
-> 本脚本通过打码平台（2captcha / CapMonster / CapSolver）自动解验证码后完成续期。
+1. **舍弃外部通知网关，原生直连 Telegram**：脚本内置 Telegram Bot API 推送模块，每次执行完成后直接将**最新控制面板截图 + 续期明细报告**发送到您的 Telegram。
+2. **本地内核级反检测过验证（不走任何第三方打码平台）**：
+   - MWS 面板已限制纯后端接口续期（返回 `403 captcha_required`），要求必须在画面中完成验证。
+   - 本项目采用 **Patchright**（Chromium 底层源码级去特征驱动）搭配 **Xvfb 虚拟有头显示器**与**人类拟真鼠标轨迹移动**，直接在本地模拟真实用户点击 `https://cloud.m-ws.cc/dash` 上的续期按钮（兼容 `Renew` / `延長` / `续期`），让 Cloudflare Turnstile 人机校验无感自动通过。
+3. **离线实例自动唤醒**：自动识别 `offline` / `stopped` 实例并点击启动，续期后通过接口二次核验时间是否重置回 `168h`（7 天）。
+4. **自动刷新 Token 与清理日志**：自动捕获新 Cookie 写回 `MWS_TOKEN`（需配置 `GH_PAT`），并自动清理多余的 Actions 历史运行记录。
 
-## 原理
-
-前端续期流程（从官网 JS 反编译）：
-
-1. `GET /api/auth/me` → 拿到 `turnstile_site_key`
-2. 用 sitekey + `action=renew` 解 Cloudflare Turnstile
-3. `POST /api/bots/{id}/renew` 或 `/api/sites/{id}/renew`，body：
-   ```json
-   {"turnstile_token": "<cf-turnstile-response>"}
-   ```
-
-脚本每周一、三、五定时跑一次，对账号下所有 Bot / 网站逐个解 Turnstile + 续期，然后通过 **notify-gateway**（[2Bdou/notify-gateway](https://github.com/2Bdou/notify-gateway)）统一上报结果。
-
-## 用法
+## 配置步骤
 
 ### 1. Fork 本仓库
 
-### 2. 填 Secrets
+点击右上角 **Fork** 复制到您的账号下。
 
-仓库 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**：
+### 2. 配置 GitHub Secrets
 
-| Name | 值 | 必填 |
-|------|----|------|
-| `MWS_TOKEN` | 登录 token（下面教你怎么拿） | ✅ |
-| `CAPTCHA_API_KEY` | 打码平台 API Key | ✅ |
-| `CAPTCHA_PROVIDER` | `2captcha` / `capmonster` / `capsolver`（默认 `2captcha`） | 可选 |
-| `NOTIFY_URL` | 通知网关地址 | 可选 |
-| `NOTIFY_TOKEN` | 通知网关 token | 可选 |
-| `GH_PAT` | 有 secrets 写权限的 PAT（用于自动刷新 MWS_TOKEN） | 可选 |
+进入仓库 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**，添加以下变量：
 
-### 3. 打码平台怎么选
+| Secret 名称 | 说明与获取方式 | 是否必填 |
+| :--- | :--- | :---: |
+| **`MWS_TOKEN`** | 登录 [cloud.m-ws.cc/dash](https://cloud.m-ws.cc/dash)，按 `F12` → `Application` → `Cookies`，复制 `__Host-mrtcloud_token` 的完整值（`eyJ...` 开头）。 | ✅ 必填 |
+| **`TG_BOT_TOKEN`** | 向 Telegram `@BotFather` 申请机器人获得的 API Token。 | ✅ 必填 |
+| **`TG_CHAT_ID`** | 接收图文报告的 Telegram 账号 ID（可通过 `@userinfobot` 获取）。 | ✅ 必填 |
+| **`GH_PAT`** | 具有仓库 `Secrets: Write` 权限的 Personal Access Token，用于自动更新续期后的新 Token。 | 可选 |
 
-任选其一注册并充值（Turnstile 约 $0.001–0.003 / 次）：
+### 3. 手动运行测试
 
-- [2captcha](https://2captcha.com/) — 默认，任务类型 `TurnstileTaskProxyless`
-- [CapMonster Cloud](https://capmonster.cloud/) — 设 `CAPTCHA_PROVIDER=capmonster`
-- [CapSolver](https://www.capsolver.com/) — 设 `CAPTCHA_PROVIDER=capsolver`
-
-每个 Bot/Site 续期消耗 **1 次** Turnstile 解题。
-
-### 4. 怎么拿 MWS_TOKEN
-
-1. 浏览器登录 [cloud.m-ws.cc](https://cloud.m-ws.cc)
-2. 按 `F12` → **Network（网络）**
-3. 刷新页面或点一次 Renew
-4. 点任意 `bots` / `auth/me` 请求
-5. 在 **Request Headers** 找到 `cookie:`，复制 `__Host-mrtcloud_token=` **后面那一长串**（`eyJ...` 开头）
-6. 粘贴进 GitHub Secret `MWS_TOKEN`
-
-### 5. 手动跑一次验证
-
-仓库 → **Actions** → **MWS Renew** → **Run workflow**。看到绿色 ✅ 即成功。
-
-## 改运行时间
-
-默认每周一、三、五**北京时间 09:00**。改 `.github/workflows/renew.yml` 里的 `cron`（GitHub 用 UTC，北京时间减 8 小时）：
-
-```
-'0 1 * * 1,3,5'   # UTC 01:00 = 北京时间 09:00，周一三五
-```
-
-## 常见错误
-
-| 现象 | 原因 | 处理 |
-|------|------|------|
-| `HTTP 403 captcha_required` | 未带 / 错误的 turnstile_token | 检查 CAPTCHA_API_KEY、余额、PROVIDER |
-| `Turnstile 求解失败` | 打码 Key 无效或余额不足 | 登录打码平台查余额 |
-| `token 已失效` | JWT 过期（约 26 天） | 重新抓 MWS_TOKEN |
-| `通知上报失败: unknown url type` | NOTIFY_URL 为空 | 不配通知可忽略，或填正确 URL |
+进入仓库 **Actions** → 左侧 **🚀 MWS 自动续期与离线唤醒** → 点击 **Run workflow**。
+运行完成后，您的 Telegram 会收到面板最新截图，且日志显示 `✅ Bot xxx：xxh → 168h | 🟢 在线` 即表示成功。
 
 ## 免责声明
 
-本项目仅供个人使用，用于续期你自己的账号资源。请遵守 MWS 平台的服务条款，不要用于批量注册或薅羊毛。打码费用由你自行承担。
+本项目仅供个人学习与自动化运维使用，请遵守 MWS 平台服务条款。
