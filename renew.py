@@ -231,13 +231,14 @@ async def main_async():
                 browser = await p.chromium.launch_persistent_context(
                     user_data_dir=PROFILE_DIR, headless=False, no_viewport=True,
                     args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"],
+                    extra_http_headers={"Cookie": f"{COOKIE_NAME}={mws_token}"},
                 )
                 ctx = browser
             else:
                 browser = await p.chromium.launch(
                     headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"],
                 )
-                ctx = await browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP")
+                ctx = await browser.new_context(viewport={"width": 1366, "height": 900}, locale="ja-JP", extra_http_headers={"Cookie": f"{COOKIE_NAME}={mws_token}"})
 
             print("[*] 注入 Cookie 并验证...")
             await ctx.add_cookies([{
