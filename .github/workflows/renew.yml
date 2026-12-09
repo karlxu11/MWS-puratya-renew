@@ -29,10 +29,17 @@ jobs:
           pip install requests patchright
           patchright install chromium --with-deps
 
+      - name: 安装依赖
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          pip install requests patchright patchright-turnstile
+          patchright install chromium --with-deps
+
       - name: 运行续期
         env:
-          MWS_TOKEN: ${{ secrets.MWS_TOKEN }}                # Cookie 方式
-          # MWS_BEARER_TOKEN: ${{ secrets.MWS_BEARER_TOKEN }} # Bearer 方式 (可选)
+          MWS_TOKEN: ${{ secrets.MWS_TOKEN }}
+          PEAK_API_KEY: ${{ secrets.PEAK_API_KEY }}   # 外置解算 API 密钥
+          NODE_LINK: ${{ secrets.NODE_LINK }}         # 可选：API 代理出口
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GH_PAT: ${{ secrets.GH_PAT }}
