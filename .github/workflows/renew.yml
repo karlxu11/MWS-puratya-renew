@@ -2,6 +2,7 @@ name: 🚀 MWS 自动续期与离线唤醒
 
 on:
   schedule:
+    # UTC 01:00 = 北京时间 09:00，每周一、三、五运行
     - cron: '0 1 * * 1,3,5'
   workflow_dispatch: {}
 
