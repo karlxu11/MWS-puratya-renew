@@ -1,92 +1,83 @@
 # MWS 自动续期（puratya-renew）
 
-[cloud.puratya.com](https://cloud.m-ws.cc)（MWS）的 Bot / 网站有 **7 天倒计时**，到期会自动停止。点一下 `Renew` 按钮就能把倒计时重置回 7 天。
+[cloud.m-ws.cc](https://cloud.m-ws.cc)（MWS）的 Bot / 网站有 **7 天倒计时**，到期会自动停止。点一下 `Renew` 按钮就能把倒计时重置回 7 天。
 
-这个项目帮你**每周一、三、五自动点续期**，让你挂在上面的 Bot / 网站永不停止，完全免费、不用自己每天登录去点。
+这个项目帮你**每周一、三、五自动点续期**，让你挂在上面的 Bot / 网站永不停止。
+
+> ⚠️ **2026-12 平台更新**：续期接口已强制 Cloudflare Turnstile 人机验证。  
+> 纯 API 请求会返回 `403 captcha_required`（「延長には画面での確認が必要です」）。  
+> 本脚本通过打码平台（2captcha / CapMonster / CapSolver）自动解验证码后完成续期。
 
 ## 原理
 
-续期按钮背后其实就是一次请求：
+前端续期流程（从官网 JS 反编译）：
 
-```
-POST /api/bots/{id}/renew     # Bot 续期
-POST /api/sites/{id}/renew    # 网站续期
-```
+1. `GET /api/auth/me` → 拿到 `turnstile_site_key`
+2. 用 sitekey + `action=renew` 解 Cloudflare Turnstile
+3. `POST /api/bots/{id}/renew` 或 `/api/sites/{id}/renew`，body：
+   ```json
+   {"turnstile_token": "<cf-turnstile-response>"}
+   ```
 
-脚本每周一、三、五定时跑一次，把账号下所有 Bot / 网站全部续期，然后通过 **notify-gateway**（[2Bdou/notify-gateway](https://github.com/2Bdou/notify-gateway)）统一上报结果，网关再把通知发到你的邮件 + Telegram。
+脚本每周一、三、五定时跑一次，对账号下所有 Bot / 网站逐个解 Turnstile + 续期，然后通过 **notify-gateway**（[2Bdou/notify-gateway](https://github.com/2Bdou/notify-gateway)）统一上报结果。
 
-> 通知通道（SMTP / Telegram）收件人统一在网关后台配置，本仓库**不**内置、也**不**配 SMTP / Bot Token / 收件人。只需给网关上报地址和 Key。
-
-## 用法（3 步）
+## 用法
 
 ### 1. Fork 本仓库
 
-点右上角 **Fork**。
-
 ### 2. 填 Secrets
 
-进入你的仓库 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**，填：
+仓库 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**：
 
-| Name           | 值                                   | 必填 |
-| -------------- | ------------------------------------ | ---- |
-| `MWS_TOKEN`    | 你的登录 token（下面教你怎么拿）       | ✅   |
+| Name | 值 | 必填 |
+|------|----|------|
+| `MWS_TOKEN` | 登录 token（下面教你怎么拿） | ✅ |
+| `CAPTCHA_API_KEY` | 打码平台 API Key | ✅ |
+| `CAPTCHA_PROVIDER` | `2captcha` / `capmonster` / `capsolver`（默认 `2captcha`） | 可选 |
+| `NOTIFY_URL` | 通知网关地址 | 可选 |
+| `NOTIFY_TOKEN` | 通知网关 token | 可选 |
+| `GH_PAT` | 有 secrets 写权限的 PAT（用于自动刷新 MWS_TOKEN） | 可选 |
 
+### 3. 打码平台怎么选
 
-### 3. 手动跑一次验证
+任选其一注册并充值（Turnstile 约 $0.001–0.003 / 次）：
 
-仓库 → **Actions** → 左侧 **MWS Renew** → **Run workflow** → **Run workflow**。看到绿色 ✅ 就成功了。
+- [2captcha](https://2captcha.com/) — 默认，任务类型 `TurnstileTaskProxyless`
+- [CapMonster Cloud](https://capmonster.cloud/) — 设 `CAPTCHA_PROVIDER=capmonster`
+- [CapSolver](https://www.capsolver.com/) — 设 `CAPTCHA_PROVIDER=capsolver`
 
-## 怎么拿 MWS_TOKEN
+每个 Bot/Site 续期消耗 **1 次** Turnstile 解题。
 
-1. 浏览器登录 [cloud.puratya.com](https://cloud.m-ws.cc)
-2. 按 `F12` 打开开发者工具 → 顶部选 **Network（网络）**
-3. 刷新页面（或点一下 `Renew` 按钮）
-4. 点任意一个 `bots` / `renew` 请求
-5. 在 **Request Headers** 里找到 `cookie:` 这一行，复制 `__Host-mrtcloud_token=` **后面那一长串**（是 `eyJ...` 开头的）
+### 4. 怎么拿 MWS_TOKEN
+
+1. 浏览器登录 [cloud.m-ws.cc](https://cloud.m-ws.cc)
+2. 按 `F12` → **Network（网络）**
+3. 刷新页面或点一次 Renew
+4. 点任意 `bots` / `auth/me` 请求
+5. 在 **Request Headers** 找到 `cookie:`，复制 `__Host-mrtcloud_token=` **后面那一长串**（`eyJ...` 开头）
 6. 粘贴进 GitHub Secret `MWS_TOKEN`
 
-## ⚠️ Token 有效期
+### 5. 手动跑一次验证
 
-`MWS_TOKEN` 是个 JWT，**约 26 天后过期**。过期后脚本会检测到，向网关上报一条 `token 已失效` 的失败通知，你重新抓一次新 token 更新到 Secret 即可。
+仓库 → **Actions** → **MWS Renew** → **Run workflow**。看到绿色 ✅ 即成功。
 
 ## 改运行时间
 
-默认每周一、三、五**北京时间 09:00** 跑一次。要改，编辑 `.github/workflows/renew.yml` 里的 `cron`（注意 GitHub 用 UTC 时间，北京时间减 8 小时；5 个字段是「分 时 日 月 星期」，星期 1=周一）：
+默认每周一、三、五**北京时间 09:00**。改 `.github/workflows/renew.yml` 里的 `cron`（GitHub 用 UTC，北京时间减 8 小时）：
 
 ```
 '0 1 * * 1,3,5'   # UTC 01:00 = 北京时间 09:00，周一三五
 ```
 
-- 每天：`'0 1 * * *'`
-- 每 3 天：`'0 1 */3 * *'`（月末会跳，介意就用星期枚举）
+## 常见错误
 
-改完 commit 到默认分支生效。
-
-## 运行文件配置
-
-### 下载文件zsd.zip
-
-下载压缩包之后自行改动
-
-### ❗务必在环境变量配置DISCORD_TOKEN否则节点不通。如何配置自行找AI。❗
-
-<img width="1404" height="599" alt="649923896-24824032-9a29-4ded-9540-3d6c5455652e" src="https://github.com/user-attachments/assets/d518cedf-3de5-4665-9003-365b941314f9" />
-
-
-
-### 出口（网络）选最后一个
-
-<img width="1379" height="577" alt="649924980-22d9b8a1-484a-4f2a-8a57-11d2d6bcb251" src="https://github.com/user-attachments/assets/acf7326e-30fd-4a4c-9d96-905984ffffa3" />
-
-### 先手动跑一边，拿到分配的端口自行在app.py修改
-
-<img width="1181" height="240" alt="649925420-b4f99047-40a1-41c7-b813-2d25d8ed5b10" src="https://github.com/user-attachments/assets/5e96bd3c-994a-4619-b2fa-b0c53a61d6ff" />
-
-
-<img width="1125" height="98" alt="649927998-6a6e2142-67a4-4f73-b793-5bca3f511a05" src="https://github.com/user-attachments/assets/7485a45c-1520-46f6-83e1-b87b4fcf24f7" />
-
-
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `HTTP 403 captcha_required` | 未带 / 错误的 turnstile_token | 检查 CAPTCHA_API_KEY、余额、PROVIDER |
+| `Turnstile 求解失败` | 打码 Key 无效或余额不足 | 登录打码平台查余额 |
+| `token 已失效` | JWT 过期（约 26 天） | 重新抓 MWS_TOKEN |
+| `通知上报失败: unknown url type` | NOTIFY_URL 为空 | 不配通知可忽略，或填正确 URL |
 
 ## 免责声明
 
-本项目仅供个人使用，用于续期你自己的账号资源。请遵守 MWS 平台的服务条款，不要用于批量注册或薅羊毛。
+本项目仅供个人使用，用于续期你自己的账号资源。请遵守 MWS 平台的服务条款，不要用于批量注册或薅羊毛。打码费用由你自行承担。
