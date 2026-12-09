@@ -29,16 +29,15 @@ jobs:
           pip install requests patchright
           patchright install chromium --with-deps
 
-      - name: 🚀 运行续期与唤醒脚本 (Xvfb 拟真环境)
+      - name: 运行续期
         env:
-          MWS_TOKEN: ${{ secrets.MWS_TOKEN }}
+          MWS_TOKEN: ${{ secrets.MWS_TOKEN }}                # Cookie 方式
+          # MWS_BEARER_TOKEN: ${{ secrets.MWS_BEARER_TOKEN }} # Bearer 方式 (可选)
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           GH_PAT: ${{ secrets.GH_PAT }}
           TZ: Asia/Shanghai
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" \
-            python3 renew.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 renew.py
 
       - name: 📸 归档 Dashboard 执行截图
         if: always()
